@@ -1,0 +1,154 @@
+"""Public datasets recast as typed System One questions.
+
+Each spec says where the data lives on the Hugging Face Hub and how one row becomes an
+``Item``. Converters are pure functions of (row, label_names), so they are tested
+offline with fixtures and only ``build`` needs the network.
+
+The set covers every question type and the hard cases Jev struggles with:
+many options (banking77: 77, clinc150: 151), out-of-scope inputs (clinc ``oos``),
+paired/structured state (mnli as JSON) and ordinal scores (yelp).
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .schema import Item, Question, write_jsonl
+
+Converter = Callable[[dict[str, Any], list[str]], tuple[str | dict, Question, int] | None]
+
+
+@dataclass(frozen=True)
+class Spec:
+    name: str
+    hf_id: str
+    config: str | None
+    split: str
+    label_field: str | None
+    domain: str
+    convert: Converter
+    fallback_labels: tuple[str, ...] = ()
+
+
+def _pretty(name: str) -> str:
+    return name.replace("_", " ").strip()
+
+
+def _boolq(row, _names):
+    q = row["question"].strip().rstrip("?")
+    return (
+        row["passage"],
+        Question("noul", f"Based only on the state, is the answer to this question yes? Question: {q}?"),
+        int(bool(row["answer"])),
+    )
+
+
+def _mnli(row, names):
+    if int(row["label"]) < 0:  # unlabeled test rows
+        return None
+    return (
+        {"premise": row["premise"], "hypothesis": row["hypothesis"]},
+        Question("choice", "How does the hypothesis relate to the premise?", list(names)),
+        int(row["label"]),
+    )
+
+
+def _ag_news(row, names):
+    return (
+        row["text"],
+        Question("choice", "Which news topic is this article about?", list(names)),
+        int(row["label"]),
+    )
+
+
+def _banking77(row, names):
+    return (
+        row["text"],
+        Question("choice", "Which customer-support intent does this banking message express?",
+                 [_pretty(n) for n in names]),
+        int(row["label"]),
+    )
+
+
+def _clinc150(row, names):
+    pretty = ["out of scope (none of these)" if n == "oos" else _pretty(n) for n in names]
+    return (
+        row["text"],
+        Question("choice", "Which assistant intent does this user message express?", pretty),
+        int(row["intent"]),
+    )
+
+
+def _yelp(row, names):
+    return (
+        row["text"],
+        Question("score", "How positive is the customer's overall opinion in this review?", list(names)),
+        int(row["label"]),
+    )
+
+
+SPECS: dict[str, Spec] = {
+    s.name: s
+    for s in [
+        Spec("boolq", "google/boolq", None, "validation", None, "reading", _boolq),
+        Spec("mnli", "nyu-mll/glue", "mnli", "validation_matched", "label", "nli", _mnli,
+             ("entailment", "neutral", "contradiction")),
+        Spec("ag_news", "fancyzhx/ag_news", None, "test", "label", "news", _ag_news,
+             ("World", "Sports", "Business", "Sci/Tech")),
+        Spec("banking77", "PolyAI/banking77", None, "test", "label", "support", _banking77),
+        Spec("clinc150", "clinc/clinc_oos", "plus", "test", "intent", "assistant", _clinc150),
+        Spec("yelp", "Yelp/yelp_review_full", None, "test", "label", "reviews", _yelp,
+             ("1 star", "2 stars", "3 stars", "4 stars", "5 stars")),
+    ]
+}
+
+
+def label_names(spec: Spec, features: Any | None) -> list[str]:
+    if spec.label_field and features is not None:
+        feat = features.get(spec.label_field) if hasattr(features, "get") else None
+        names = getattr(feat, "names", None)
+        if names:
+            return list(names)
+    if spec.fallback_labels or spec.label_field is None:
+        return list(spec.fallback_labels)
+    raise RuntimeError(f"{spec.name}: no label names in dataset features and no fallback")
+
+
+def convert_rows(spec: Spec, rows: list[dict[str, Any]], names: list[str], start: int = 0) -> list[Item]:
+    items: list[Item] = []
+    for i, row in enumerate(rows, start=start):
+        out = spec.convert(row, names)
+        if out is None:
+            continue
+        state, question, label = out
+        items.append(Item(id=f"{spec.name}-{i}", dataset=spec.name, state=state,
+                          question=question, label=label, domain=spec.domain,
+                          meta={"source": spec.hf_id, "split": spec.split, "row": i}))
+    return items
+
+
+def build(name: str, n: int, out_dir: str | Path, seed: int = 0) -> Path:
+    """Download one dataset, sample ``n`` rows reproducibly, write ``<out_dir>/<name>.jsonl``."""
+    try:
+        from datasets import load_dataset
+    except ImportError as e:  # pragma: no cover - depends on optional extra
+        raise SystemExit("pip install 'sysonebench[data]' to download datasets") from e
+
+    spec = SPECS[name]
+    ds = load_dataset(spec.hf_id, spec.config, split=spec.split)
+    names = label_names(spec, ds.features)
+    idx = list(range(len(ds)))
+    random.Random(seed).shuffle(idx)
+    picked = sorted(idx[: n * 2])  # oversample: some rows (e.g. unlabeled) get dropped
+    rows = [dict(ds[i], _row=i) for i in picked]
+    items: list[Item] = []
+    for row in rows:
+        items += convert_rows(spec, [row], names, start=row["_row"])
+        if len(items) >= n:
+            break
+    path = Path(out_dir) / f"{name}.jsonl"
+    write_jsonl(path, (it.to_dict() for it in items))
+    return path
