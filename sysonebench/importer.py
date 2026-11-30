@@ -88,6 +88,22 @@ def inspect_records(records: list[dict[str, Any]], max_label_values: int = 20) -
     return "\n".join(lines)
 
 
+def take_split(records: list[dict[str, Any]], seed: int, frac: float, part: str) -> list[dict[str, Any]]:
+    """Reproduce a training notebook's split exactly:
+
+        random.seed(seed); random.shuffle(rows); val = rows[:int(len(rows) * frac)]; train = rest
+
+    random.shuffle's result depends only on the seed and the list length, so shuffling the raw
+    records here gives the same permutation as shuffling the formatted rows in the notebook.
+    """
+    if part not in ("val", "train"):
+        raise ValueError("split part must be 'val' or 'train'")
+    rows = list(records)
+    random.Random(seed).shuffle(rows)
+    k = int(len(rows) * frac)
+    return rows[:k] if part == "val" else rows[k:]
+
+
 def convert_records(
     records: list[dict[str, Any]],
     name: str,
@@ -101,7 +117,12 @@ def convert_records(
     domain: str = "custom",
     n: int = 0,
     seed: int = 0,
+    split_seed: int | None = None,
+    split_frac: float = 0.1,
+    split_part: str = "val",
 ) -> list[Item]:
+    if split_seed is not None:
+        records = take_split(records, split_seed, split_frac, split_part)
     if not state_fields:
         raise ValueError("give at least one --state-fields name")
     missing = [f for f in [*state_fields, label_field] if f not in records[0]]

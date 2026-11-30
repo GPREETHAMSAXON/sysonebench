@@ -42,7 +42,7 @@ def _names(arg: str, data_dir: str | None = None) -> list[str]:
 
 def cmd_build(a: argparse.Namespace) -> None:
     for name in _names(a.datasets):
-        path = build(name, a.n, a.out, seed=a.seed)
+        path = build(name, a.n, a.out, seed=a.seed, split=a.split)
         print(f"wrote {path}")
 
 
@@ -50,9 +50,13 @@ def cmd_run(a: argparse.Namespace) -> None:
     kwargs = {"model": a.model} if a.model else {}
     if a.base_url:
         kwargs["base_url"] = a.base_url
-    if a.backend == "hf":
+    if a.backend in ("hf", "guardrail"):
         kwargs["dtype"] = a.dtype
         kwargs["batch_size"] = a.batch_size
+    if a.backend == "guardrail" and a.tokenizer:
+        kwargs["tokenizer"] = a.tokenizer
+    if a.backend == "os1":
+        kwargs.update(dtype=a.dtype, batch_size=a.batch_size, adapter=a.adapter)
     backend = make_backend(a.backend, **kwargs)
     total = 0
     for name in _names(a.datasets, a.data):
@@ -97,6 +101,7 @@ def cmd_import(a: argparse.Namespace) -> None:
         negative=a.negative,
         labels=[s.strip() for s in a.labels.split(",")] if a.labels else None,
         domain=a.domain, n=a.n, seed=a.seed,
+        split_seed=a.split_seed, split_frac=a.split_frac, split_part=a.split_part,
     )
     q = items[0].question
     counts = Counter(it.label for it in items)
@@ -144,6 +149,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--n", type=int, default=500)
     b.add_argument("--out", default="data")
     b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--split", default="eval", choices=["eval", "train"],
+                   help="eval = benchmark items; train = the dataset's train split (for training OS1)")
     b.set_defaults(fn=cmd_build)
 
     r = sub.add_parser("run", help="run one backend over datasets")
@@ -156,7 +163,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--repeats", type=int, default=3)
     r.add_argument("--concurrency", type=int, default=1, help="keep 1 when measuring latency")
     r.add_argument("--dtype", default="auto", help="hf backend: auto (float32 on CPU, float16 on GPU), float32, float16, bfloat16")
-    r.add_argument("--batch-size", type=int, default=32, help="hf backend: options scored per forward pass")
+    r.add_argument("--batch-size", type=int, default=32, help="hf/guardrail: options scored per forward pass")
+    r.add_argument("--tokenizer", default=None, help="guardrail: tokenizer repo (default Qwen/Qwen2.5-1.5B-Instruct)")
+    r.add_argument("--adapter", default=None, help="os1: folder of a trained adapter, e.g. runs/os1-v0/adapter")
     r.add_argument("--out", required=True)
     r.set_defaults(fn=cmd_run)
 
@@ -186,6 +195,10 @@ def main(argv: list[str] | None = None) -> None:
                      help="collapse many labels to yes/no: this value means no, every other value yes")
     imp.add_argument("--labels", default=None, help="choice/score: label values in order, comma separated")
     imp.add_argument("--domain", default="custom")
+    imp.add_argument("--split-seed", type=int, default=None,
+                     help="reproduce a notebook split: random.seed(S); shuffle; first FRAC = val")
+    imp.add_argument("--split-frac", type=float, default=0.1)
+    imp.add_argument("--split-part", default="val", choices=["val", "train"])
     imp.add_argument("--n", type=int, default=1000, help="items to keep after shuffling (0 = all)")
     imp.add_argument("--seed", type=int, default=0)
     imp.add_argument("--out", default="data")

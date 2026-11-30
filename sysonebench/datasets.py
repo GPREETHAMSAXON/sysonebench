@@ -117,28 +117,37 @@ def label_names(spec: Spec, features: Any | None) -> list[str]:
     raise RuntimeError(f"{spec.name}: no label names in dataset features and no fallback")
 
 
-def convert_rows(spec: Spec, rows: list[dict[str, Any]], names: list[str], start: int = 0) -> list[Item]:
+def convert_rows(spec: Spec, rows: list[dict[str, Any]], names: list[str], start: int = 0,
+                 split: str | None = None) -> list[Item]:
     items: list[Item] = []
     for i, row in enumerate(rows, start=start):
         out = spec.convert(row, names)
         if out is None:
             continue
         state, question, label = out
-        items.append(Item(id=f"{spec.name}-{i}", dataset=spec.name, state=state,
+        hf_split = split or spec.split
+        # Evaluation ids stay "<name>-<row>"; training ids carry the split so the two can never collide.
+        item_id = f"{spec.name}-{i}" if hf_split == spec.split else f"{spec.name}-{hf_split}-{i}"
+        items.append(Item(id=item_id, dataset=spec.name, state=state,
                           question=question, label=label, domain=spec.domain,
-                          meta={"source": spec.hf_id, "split": spec.split, "row": i}))
+                          meta={"source": spec.hf_id, "split": hf_split, "row": i}))
     return items
 
 
-def build(name: str, n: int, out_dir: str | Path, seed: int = 0) -> Path:
-    """Download one dataset, sample ``n`` rows reproducibly, write ``<out_dir>/<name>.jsonl``."""
+def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "eval") -> Path:
+    """Download one dataset, sample ``n`` rows reproducibly, write ``<out_dir>/<name>.jsonl``.
+
+    split="eval" uses the benchmark split (validation/test); split="train" uses the
+    dataset's train split, which never overlaps the benchmark items.
+    """
     try:
         from datasets import load_dataset
     except ImportError as e:  # pragma: no cover - depends on optional extra
         raise SystemExit("pip install 'sysonebench[data]' to download datasets") from e
 
     spec = SPECS[name]
-    ds = load_dataset(spec.hf_id, spec.config, split=spec.split)
+    hf_split = spec.split if split == "eval" else "train"
+    ds = load_dataset(spec.hf_id, spec.config, split=hf_split)
     names = label_names(spec, ds.features)
     idx = list(range(len(ds)))
     random.Random(seed).shuffle(idx)
@@ -146,7 +155,7 @@ def build(name: str, n: int, out_dir: str | Path, seed: int = 0) -> Path:
     rows = [dict(ds[i], _row=i) for i in picked]
     items: list[Item] = []
     for row in rows:
-        items += convert_rows(spec, [row], names, start=row["_row"])
+        items += convert_rows(spec, [row], names, start=row["_row"], split=hf_split)
         if len(items) >= n:
             break
     path = Path(out_dir) / f"{name}.jsonl"

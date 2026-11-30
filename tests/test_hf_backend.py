@@ -12,24 +12,6 @@ from sysonebench.backends import HFLocalBackend  # noqa: E402
 from sysonebench.schema import Item, Question  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def tiny_model_dir(tmp_path_factory):
-    from tokenizers import Tokenizer, models, pre_tokenizers, trainers
-
-    d = tmp_path_factory.mktemp("tiny")
-    tok = Tokenizer(models.BPE(unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    corpus = ["STATE QUESTION Answer Yes No World Sports Business options levels lowest highest " * 5]
-    tok.train_from_iterator(corpus, trainers.BpeTrainer(vocab_size=300, special_tokens=["<unk>", "<pad>", "<eos>"],
-                                                        initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
-    fast = transformers.PreTrainedTokenizerFast(tokenizer_object=tok, pad_token="<pad>", eos_token="<eos>", unk_token="<unk>")
-    fast.save_pretrained(d)
-    cfg = transformers.GPT2Config(vocab_size=len(fast), n_positions=2048, n_embd=32, n_layer=2, n_head=2)
-    torch.manual_seed(0)
-    transformers.GPT2LMHeadModel(cfg).save_pretrained(d)
-    return str(d)
-
-
 def test_hf_backend_any_number_of_options(tiny_model_dir):
     be = HFLocalBackend(tiny_model_dir, device="cpu", batch_size=7)
     opts = [f"intent number {i}" for i in range(40)]  # more than the 26-letter limit
