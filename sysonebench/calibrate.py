@@ -86,8 +86,8 @@ def fit_prior_temp(probs: np.ndarray, labels: np.ndarray):
     return lambda p: apply_temperature(_softmax(_logp(p) - log_prior), T)
 
 
-def fit_vector(probs: np.ndarray, labels: np.ndarray, steps: int = 3000, lr: float = 0.5,
-               l2: float = 1e-3):
+def fit_vector_params(probs: np.ndarray, labels: np.ndarray, steps: int = 3000, lr: float = 0.5,
+                      l2: float = 1e-3) -> tuple[float, np.ndarray]:
     """Multinomial logistic regression on z = log p with a shared scale a and per-answer bias b.
 
     The NLL is convex in (a, b), so plain gradient descent from (1, 0) converges.
@@ -103,6 +103,12 @@ def fit_vector(probs: np.ndarray, labels: np.ndarray, steps: int = 3000, lr: flo
         gb = g.sum(axis=0) + l2 * b
         a -= lr * ga / max(1.0, float(np.mean(z ** 2)))  # scale step to the size of z
         b -= lr * gb
+    return a, b
+
+
+def fit_vector(probs: np.ndarray, labels: np.ndarray, steps: int = 3000, lr: float = 0.5,
+               l2: float = 1e-3):
+    a, b = fit_vector_params(probs, labels, steps, lr, l2)
     return lambda p: _softmax(a * _logp(p) + b)
 
 

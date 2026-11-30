@@ -168,24 +168,41 @@ class HFLocalBackend:
     def _pad_id(self) -> int:
         return self.tok.pad_token_id if self.tok.pad_token_id is not None else self.tok.eos_token_id
 
+    def _cache_kw(self) -> str:
+        """transformers >=5.2x renamed past_key_values -> cache; support both."""
+        import inspect
+
+        return "cache" if "cache" in inspect.signature(self.lm.forward).parameters else "past_key_values"
+
+    def _keep_last(self) -> dict[str, int]:
+        """logits_to_keep=1: only the last position's scores are needed from a prompt pass;
+        skipping the other ~hundreds avoids a vocab-sized matmul and softmax per position."""
+        import inspect
+
+        return {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(self.lm.forward).parameters else {}
+
     def _scores_cached(self, prefix: list[int], conts: list[list[int]]) -> list[float]:
+        torch = self.torch
+        with torch.inference_mode():
+            out = self.lm(input_ids=torch.tensor([prefix], device=self.device), use_cache=True, **self._keep_last())
+            first_logp = torch.log_softmax(out.logits[0, -1].float(), dim=-1).cpu()  # predicts option token 0
+            base_cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+            return self._score_conts(first_logp, base_cache, len(prefix), conts)
+
+    def _score_conts(self, first_logp: Any, base_cache: Any, prefix_len: int, conts: list[list[int]]) -> list[float]:
+        """Score option continuations on top of an already-computed prompt cache.
+
+        first_logp: log-probs at the prompt's last position (they predict each option's first token).
+        base_cache: the prompt's key/value cache; never modified (copied per batch).
+        """
         import copy
 
         torch = self.torch
         dev = self.device
-        # transformers >=5.2x renamed past_key_values -> cache; support both.
-        import inspect
-
-        cache_kw = "cache" if "cache" in inspect.signature(self.lm.forward).parameters else "past_key_values"
+        cache_kw = self._cache_kw()
+        scores: list[float] = []
+        pad = self._pad_id()
         with torch.inference_mode():
-            # logits_to_keep=1: only the last position's scores are needed from the prompt pass;
-            # skipping the other ~hundreds avoids a vocab-sized matmul and softmax per position.
-            kw = {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(self.lm.forward).parameters else {}
-            out = self.lm(input_ids=torch.tensor([prefix], device=dev), use_cache=True, **kw)
-            first_logp = torch.log_softmax(out.logits[0, -1].float(), dim=-1).cpu()  # predicts option token 0
-            base_cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
-            scores: list[float] = []
-            pad = self._pad_id()
             for s in range(0, len(conts), self.batch_size):
                 chunk = conts[s : s + self.batch_size]
                 # Token 0 of each option is scored from the prefix's last position.
@@ -195,14 +212,14 @@ class HFLocalBackend:
                 if L:
                     b = len(chunk)
                     ids = torch.full((b, L), pad, dtype=torch.long)
-                    att = torch.zeros((b, len(prefix) + L), dtype=torch.long)
-                    att[:, : len(prefix)] = 1
+                    att = torch.zeros((b, prefix_len + L), dtype=torch.long)
+                    att[:, :prefix_len] = 1
                     for i, c in enumerate(chunk):
                         # feed c[0..n-2]; their logits predict c[1..n-1]
                         feed = c[:-1]
                         if feed:
                             ids[i, : len(feed)] = torch.tensor(feed)
-                            att[i, len(prefix) : len(prefix) + len(feed)] = 1
+                            att[i, prefix_len : prefix_len + len(feed)] = 1
                     cache = copy.deepcopy(base_cache)
                     cache.batch_repeat_interleave(b)
                     logits = self.lm(input_ids=ids.to(dev), attention_mask=att.to(dev),
@@ -251,12 +268,14 @@ class JevBackend:
     URL = "https://api.typesafe.ai/v1/systemone"
 
     def __init__(self, model: str = "jev-1.14.0", api_key: str | None = None, url: str | None = None,
-                 timeout: float = 30.0, client: httpx.Client | None = None, **_: Any) -> None:
+                 timeout: float = 30.0, client: httpx.Client | None = None, base_url: str | None = None,
+                 **_: Any) -> None:
         self.model = model
-        self.url = url or self.URL
+        # base_url lets the same client test any Jev-compatible server, e.g. a local OS1 server.
+        self.url = url or (base_url.rstrip("/") + "/v1/systemone" if base_url else self.URL)
         key = api_key or os.environ.get("TYPESAFE_API_KEY", "")
         self.client = client or httpx.Client(timeout=timeout)
-        self.headers = {"Authorization": f"Bearer {key}"}
+        self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     def request_body(self, item: Item) -> dict[str, Any]:
         q = item.question

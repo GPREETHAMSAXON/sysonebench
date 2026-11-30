@@ -84,6 +84,18 @@ def cmd_report(a: argparse.Namespace) -> None:
     print(f"wrote {a.out} and {Path(a.out).with_suffix('.json')}")
 
 
+def cmd_fit_calibration(a: argparse.Namespace) -> None:
+    from os1.calibration import fit_calibration_set, to_markdown as cal_md
+
+    paths = sorted({p for pat in a.paths for p in glob.glob(pat)})
+    if not paths:
+        raise SystemExit("no prediction files matched")
+    cs = fit_calibration_set(paths, a.data, alpha=a.alpha, min_items=a.min_items)
+    cs.save(a.out)
+    print(cal_md(cs))
+    print(f"wrote {a.out} ({len(cs.entries)} question definitions)")
+
+
 def cmd_inspect(a: argparse.Namespace) -> None:
     from .importer import inspect_records, load_records
 
@@ -178,6 +190,14 @@ def main(argv: list[str] | None = None) -> None:
     cal.add_argument("paths", nargs="+", help="prediction .jsonl files or globs")
     cal.add_argument("--out", default="results/calibration.md")
     cal.set_defaults(fn=cmd_calibrate)
+
+    fc = sub.add_parser("fit-calibration", help="fit the runtime calibration file for one model (os1 server)")
+    fc.add_argument("paths", nargs="+", help="prediction .jsonl files or globs, all from ONE model")
+    fc.add_argument("--data", default="data", help="folder with the dataset .jsonl files the predictions came from")
+    fc.add_argument("--alpha", type=float, default=0.05, help="target error rate when acting automatically")
+    fc.add_argument("--min-items", type=int, default=50)
+    fc.add_argument("--out", default="calib/calibration.json")
+    fc.set_defaults(fn=cmd_fit_calibration)
 
     ins = sub.add_parser("inspect", help="show the fields and label values of any data file")
     ins.add_argument("file")
