@@ -68,6 +68,17 @@ def cmd_report(a: argparse.Namespace) -> None:
     print(f"wrote {a.out} and {Path(a.out).with_suffix('.json')}")
 
 
+def cmd_calibrate(a: argparse.Namespace) -> None:
+    from .calibrate import to_markdown as cal_markdown, write_calibration
+
+    paths = sorted({p for pat in a.paths for p in glob.glob(pat)})
+    if not paths:
+        raise SystemExit("no prediction files matched")
+    rows = write_calibration(paths, a.out)
+    print(cal_markdown(rows))
+    print(f"wrote {a.out} and {Path(a.out).with_suffix('.json')}")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="sysonebench")
     sub = p.add_subparsers(required=True)
@@ -97,6 +108,11 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("paths", nargs="+", help="prediction .jsonl files or globs")
     rep.add_argument("--out", default="results/report.md")
     rep.set_defaults(fn=cmd_report)
+
+    cal = sub.add_parser("calibrate", help="post-hoc temperature scaling on saved predictions")
+    cal.add_argument("paths", nargs="+", help="prediction .jsonl files or globs")
+    cal.add_argument("--out", default="results/calibration.md")
+    cal.set_defaults(fn=cmd_calibrate)
 
     a = p.parse_args(argv)
     a.fn(a)
