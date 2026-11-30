@@ -5,13 +5,13 @@ Phase 0 showed what each question type needs:
   which removed answer bias and added up to 11 accuracy points;
 * more options: label-free prior correction + temperature.
 
-On top of the calibrated probability, an act/escalate threshold is fitted per question so
-that, among answers the software acts on automatically, the error rate stays near a target
-alpha. It is chosen by fixed-sequence testing from the most confident answers downward, using
-the (errors + 1) / (accepted + 1) bound (checked once about 1/alpha answers are accepted), and
-stops at the first threshold that breaks it. This
-is a finite-sample-corrected estimate, not a strict guarantee: it holds approximately when new
-questions look like the calibration data.
+The calibration method is chosen per question by cross-fitted NLL, with "identity" allowed:
+a model trained with a proper scoring rule may already be calibrated.
+
+On top of the calibrated probability, an act/escalate threshold is fitted per question with
+Learn-then-Test (Bonferroni over a coverage grid, Clopper-Pearson bound): with
+probability >= 1 - delta (default 0.9), the error rate among auto-acted answers is <= alpha,
+for new questions that look like the calibration data.
 
 A calibration file maps a question definition (type + instructions + options) to its
 calibrator, so a server applies it to any request that asks that same question.
@@ -52,7 +52,7 @@ def question_key(q: Question) -> str:
 
 @dataclass
 class Calibrator:
-    method: str                      # "vector" | "prior+temp" | "identity"
+    method: str                      # "vector" | "temp" | "prior+temp" | "identity"
     k: int
     a: float = 1.0                   # vector: scale on log p
     b: list[float] = field(default_factory=list)          # vector: per-answer bias
@@ -67,52 +67,115 @@ class Calibrator:
             q = _softmax(self.a * _logp(p) + np.asarray(self.b))
         elif self.method == "prior+temp":
             q = apply_temperature(_softmax(_logp(p) - np.asarray(self.log_prior)), self.T)
+        elif self.method == "temp":
+            q = apply_temperature(p, self.T)
         else:
             q = p / p.sum()
         return q[0].tolist()
 
 
-def fit_calibrator(probs: np.ndarray, labels: np.ndarray) -> Calibrator:
+def _fit_method(method: str, probs: np.ndarray, labels: np.ndarray) -> Calibrator:
     k = probs.shape[1]
-    if k <= VECTOR_MAX_K:
+    if method == "vector":
         a, b = fit_vector_params(probs, labels)
         return Calibrator("vector", k, a=float(a), b=[float(x) for x in b])
-    log_prior = np.log(np.clip(probs.mean(axis=0), EPS, 1.0))
-    T = fit_temperature(_softmax(_logp(probs) - log_prior), labels)
-    return Calibrator("prior+temp", k, log_prior=[float(x) for x in log_prior], T=float(T))
+    if method == "temp":
+        return Calibrator("temp", k, T=float(fit_temperature(probs, labels)))
+    if method == "prior+temp":
+        log_prior = np.log(np.clip(probs.mean(axis=0), EPS, 1.0))
+        T = fit_temperature(_softmax(_logp(probs) - log_prior), labels)
+        return Calibrator("prior+temp", k, log_prior=[float(x) for x in log_prior], T=float(T))
+    return Calibrator("identity", k)
 
 
-def conformal_threshold(conf: np.ndarray, correct: np.ndarray, alpha: float,
-                        min_accept: int | None = None) -> tuple[float | None, float, float]:
-    """Lowest confidence threshold whose accepted answers keep (errors+1)/(accepted+1) <= alpha.
+def _nll_of(cal: Calibrator, probs: np.ndarray, labels: np.ndarray) -> float:
+    q = np.array([cal.apply(row) for row in probs])
+    return float(-np.mean(np.log(np.clip(q[np.arange(len(labels)), labels], EPS, 1.0))))
 
-    Fixed-sequence: walk from the most confident answer down and stop at the first violation.
-    The +1 correction means even zero errors need about 1/alpha accepted answers before the
-    bound can pass, so checking starts once ``min_accept`` (default ceil(1/alpha)) answers are in.
-    Returns (threshold or None if nothing qualifies, coverage, error rate among accepted).
-    """
+
+def fit_calibrator(probs: np.ndarray, labels: np.ndarray, seed: int = 0) -> Calibrator:
+    """Pick the method with the lowest 2-fold cross-fitted NLL among identity, temp, vector
+    (up to VECTOR_MAX_K options) and prior+temp, then refit it on all items.
+
+    "identity" is a candidate on purpose: a model trained with a proper scoring rule may already
+    be calibrated, and a forced correction can make it worse (seen on OS1 v0's clinc150)."""
+    k = probs.shape[1]
+    methods = ["identity", "temp", "prior+temp"] + (["vector"] if k <= VECTOR_MAX_K else [])
+    perm = np.random.default_rng(seed).permutation(len(labels))
+    halves = (perm[: len(perm) // 2], perm[len(perm) // 2 :])
+    best, best_nll = "identity", float("inf")
+    for m in methods:
+        nll = 0.0
+        for fit_idx, test_idx in (halves, halves[::-1]):
+            cal = _fit_method(m, probs[fit_idx], labels[fit_idx])
+            nll += _nll_of(cal, probs[test_idx], labels[test_idx]) * len(test_idx)
+        nll /= len(labels)
+        if nll < best_nll - 1e-9:
+            best, best_nll = m, nll
+    return _fit_method(best, probs, labels)
+
+
+def binom_ucb(errors: int, n: int, delta: float) -> float:
+    """Clopper-Pearson upper confidence bound on an error rate: the largest p with
+    P(Binomial(n, p) <= errors) >= delta. Bisection on the exact binomial CDF (no scipy)."""
     import math as _math
 
-    if min_accept is None:
-        min_accept = _math.ceil(1 / alpha)
+    if n == 0:
+        return 1.0
+    if errors >= n:
+        return 1.0
+
+    def cdf(p: float) -> float:
+        if p <= 0:
+            return 1.0
+        if p >= 1:
+            return 0.0
+        lp, lq = _math.log(p), _math.log1p(-p)
+        terms = [_math.lgamma(n + 1) - _math.lgamma(i + 1) - _math.lgamma(n - i + 1) + i * lp + (n - i) * lq
+                 for i in range(errors + 1)]
+        m = max(terms)
+        return _math.exp(m) * sum(_math.exp(t - m) for t in terms)
+
+    lo, hi = errors / n, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if cdf(mid) > delta:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def conformal_threshold(conf: np.ndarray, correct: np.ndarray, alpha: float, delta: float = 0.1,
+                        step: float = 0.05) -> tuple[float | None, float, float]:
+    """Act threshold with a statistical guarantee (Learn-then-Test with a Bonferroni correction).
+
+    Candidate thresholds sit on a coarse grid of coverage levels (5%, 10%, ... 100% of answers,
+    most confident first). Every candidate is tested at level delta / (number of candidates): it
+    passes if the Clopper-Pearson upper bound on the error rate of the answers it would act on is
+    <= alpha. The largest passing coverage is chosen. With probability >= 1 - delta, the error
+    among auto-acted answers is <= alpha, for new questions that look like the calibration data.
+    Unlike stopping at the first failure, a few confidently-wrong items at the very top (a small
+    first grid point) do not block a larger, well-supported coverage.
+    Returns (threshold or None, coverage, observed error among accepted).
+    """
+    n = len(conf)
     order = np.argsort(-conf, kind="stable")
     c, ok = conf[order], correct[order]
-    n = len(c)
-    best_i, errors, i = -1, 0, 0
-    while i < n:
-        j = i
-        while j < n and c[j] == c[i]:  # accept ties together
-            errors += int(not ok[j])
-            j += 1
-        if j >= min_accept:
-            if (errors + 1) / (j + 1) > alpha:
-                break
-            best_i = j - 1
-        i = j
-    if best_i < 0:
+    grid = np.arange(step, 1.0 + 1e-9, step)
+    level = delta / len(grid)
+    best: tuple[float, int] | None = None
+    for cov in grid:
+        m = max(1, int(np.ceil(cov * n)))
+        thr = c[m - 1]
+        m = int(np.sum(c >= thr))  # ties at the threshold are accepted together
+        errors = int(m - ok[:m].sum())
+        if binom_ucb(errors, m, level) <= alpha and (best is None or m > best[1]):
+            best = (float(thr), m)
+    if best is None:
         return None, 0.0, float("nan")
-    acc_n = best_i + 1
-    return float(c[best_i]), acc_n / n, float(1 - ok[:acc_n].mean())
+    thr, m = best
+    return thr, m / n, float(1 - ok[:m].mean())
 
 
 @dataclass
@@ -128,6 +191,8 @@ class Entry:
     n: int
     ece_before: float
     ece_after: float
+    heldout_coverage: float = float("nan")  # threshold fitted on one half, measured on the other
+    heldout_error: float = float("nan")
 
 
 class CalibrationSet:
@@ -164,6 +229,26 @@ class CalibrationSet:
         return cls(data["model"], entries)
 
 
+def heldout_estimate(probs: np.ndarray, labels: np.ndarray, alpha: float, seed: int = 0) -> tuple[float, float]:
+    """Honest estimate: fit calibrator + threshold on one half, measure coverage and error on the
+    other half, both ways. Returns (coverage, error among acted answers); error is nan if nothing acted."""
+    perm = np.random.default_rng(seed).permutation(len(labels))
+    halves = (perm[: len(perm) // 2], perm[len(perm) // 2 :])
+    acted, wrong, total = 0, 0, 0
+    for fit_idx, test_idx in (halves, halves[::-1]):
+        cal = fit_calibrator(probs[fit_idx], labels[fit_idx])
+        fp = np.array([cal.apply(r) for r in probs[fit_idx]])
+        thr, _, _ = conformal_threshold(fp.max(axis=1), (fp.argmax(axis=1) == labels[fit_idx]).astype(int), alpha)
+        tp = np.array([cal.apply(r) for r in probs[test_idx]])
+        total += len(test_idx)
+        if thr is None:
+            continue
+        sel = tp.max(axis=1) >= thr
+        acted += int(sel.sum())
+        wrong += int((tp.argmax(axis=1)[sel] != labels[test_idx][sel]).sum())
+    return acted / max(total, 1), (wrong / acted if acted else float("nan"))
+
+
 def fit_calibration_set(pred_paths: list[str | Path], data_dir: str | Path, alpha: float = 0.05,
                         min_items: int = 50) -> CalibrationSet:
     """Fit one calibrator + threshold per question definition from saved predictions (run 0)."""
@@ -174,7 +259,7 @@ def fit_calibration_set(pred_paths: list[str | Path], data_dir: str | Path, alph
             p = Prediction.from_dict(d)
             if p.run == 0 and p.ok:
                 preds[f"{p.dataset}\x00{p.item_id}"] = p
-                models.add(f"{p.backend}:{p.model}")
+                models.add(p.model if p.model.startswith(f"{p.backend}:") else f"{p.backend}:{p.model}")
     if len(models) != 1:
         raise ValueError(f"give predictions from exactly one model, found {sorted(models)}")
 
@@ -200,23 +285,31 @@ def fit_calibration_set(pred_paths: list[str | Path], data_dir: str | Path, alph
         cprobs = np.array([cal.apply(row) for row in probs])
         conf, correct = cprobs.max(axis=1), (cprobs.argmax(axis=1) == labels).astype(int)
         thr, cov, err = conformal_threshold(conf, correct, alpha)
+        h_cov, h_err = heldout_estimate(probs, labels, alpha)
         q = pairs[0][1].question
         cs.entries[qkey] = Entry(
             key=qkey, dataset=pairs[0][1].dataset, question=asdict(q), calibrator=cal, alpha=alpha,
             threshold=thr, coverage=cov, error_at_threshold=err, n=len(pairs),
             ece_before=M.ece(probs.max(axis=1), (probs.argmax(axis=1) == labels).astype(int)),
-            ece_after=M.ece(conf, correct),
+            ece_after=M.ece(conf, correct), heldout_coverage=h_cov, heldout_error=h_err,
         )
     return cs
 
 
 def to_markdown(cs: CalibrationSet) -> str:
-    lines = [f"Calibration for {cs.model} (fitted on all items; use `sysonebench calibrate` for held-out estimates)\n",
-             "| Dataset | Type | k | Method | n | ECE before | ECE after | Act threshold | Auto-act coverage | Error when acting |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    alpha = next(iter(cs.entries.values())).alpha if cs.entries else float("nan")
+    lines = [f"Calibration for {cs.model}\n",
+             "| Dataset | Type | k | Method | n | ECE before | ECE after | Act threshold | Coverage (fit) "
+             "| Error (fit) | Coverage (held-out) | Error (held-out) |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for e in sorted(cs.entries.values(), key=lambda e: e.dataset):
         thr = "none (always escalate)" if e.threshold is None else f"{e.threshold:.3f}"
         err = "–" if e.threshold is None else f"{e.error_at_threshold:.3f}"
+        h_err = "–" if e.heldout_error != e.heldout_error else f"{e.heldout_error:.3f}"
         lines.append(f"| {e.dataset} | {e.question['type']} | {e.calibrator.k} | {e.calibrator.method} | {e.n} "
-                     f"| {e.ece_before:.3f} | {e.ece_after:.3f} | {thr} | {e.coverage:.1%} | {err} |")
-    return "\n".join(lines) + f"\n\nTarget error when acting automatically: alpha = {next(iter(cs.entries.values())).alpha if cs.entries else '–'}.\n"
+                     f"| {e.ece_before:.3f} | {e.ece_after:.3f} | {thr} | {e.coverage:.1%} | {err} "
+                     f"| {e.heldout_coverage:.1%} | {h_err} |")
+    return "\n".join(lines) + (
+        f"\n\nAct threshold: with 90% confidence, the error among auto-acted answers is <= alpha = {alpha} "
+        "(Learn-then-Test: Clopper-Pearson bound, Bonferroni over a 5%-step coverage grid). 'Fit' columns use all items; "
+        "'held-out' columns fit on one half and measure on the other, which is the honest estimate.\n")
