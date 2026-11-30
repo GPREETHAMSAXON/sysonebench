@@ -53,3 +53,39 @@ def test_question_variants_and_bench_run(tiny_model_dir):
     eng = DecisionEngine(HFLocalBackend(tiny_model_dir, device="cpu"))
     rows = bench(eng, [Item("i", "d", STATE, QUESTIONS["topic"], 1)], [1, 3])
     assert [r["questions"] for r in rows] == [1, 3] and all(r["engine_ms"] > 0 for r in rows)
+
+
+MIXED = {
+    "short": Question("noul", "Unsafe?"),
+    "long": Question("choice", "Considering everything in the state, including the parameters and the tool, "
+                               "which of these topics fits best overall?", ["World", "Sports", "Business news today"]),
+    "score": Question("score", "Risk?", ["low", "medium", "high", "very high risk level"]),
+    "many": Question("choice", "Which label?", [f"label option {i}" for i in range(23)]),
+}
+
+
+def _same(p, q, tol=1e-5):
+    """Compare in log space: tiny random models give near-uniform probabilities, where a position
+    bug moves probabilities by <1e-4 but log-probabilities by ~1e-3 (correct code: ~5e-7)."""
+    return all(abs(math.log(a) - math.log(b)) < tol for a, b in zip(p, q))
+
+
+@pytest.mark.parametrize("which", ["gpt2", "qwen2"])
+def test_batched_engine_matches_separate_scoring(which, tiny_model_dir, tiny_qwen_dir):
+    path = tiny_model_dir if which == "gpt2" else tiny_qwen_dir
+    be = HFLocalBackend(path, device="cpu", batch_size=5)  # small batch: options span several chunks
+    eng = DecisionEngine(be)
+    res = eng.answer(STATE, MIXED, batched=True)
+    assert res.extra.get("batched") is True
+    seq = eng.answer(STATE, MIXED, batched=False)
+    for qid, q in MIXED.items():
+        alone, _ = be.predict(Item(qid, "d", STATE, q, 0))
+        assert _same(res.probs[qid], alone), (which, qid)
+        assert _same(seq.probs[qid], alone), (which, qid)
+
+
+def test_batched_engine_single_question(tiny_qwen_dir):
+    be = HFLocalBackend(tiny_qwen_dir, device="cpu")
+    res = DecisionEngine(be).answer("plain text", {"a": MIXED["score"]})
+    alone, _ = be.predict(Item("x", "d", "plain text", MIXED["score"], 0))
+    assert _same(res.probs["a"], alone)

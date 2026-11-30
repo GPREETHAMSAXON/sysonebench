@@ -22,3 +22,27 @@ def tiny_model_dir(tmp_path_factory):
     torch.manual_seed(0)
     transformers.GPT2LMHeadModel(cfg).save_pretrained(d)
     return str(d)
+
+
+@pytest.fixture(scope="session")
+def tiny_qwen_dir(tmp_path_factory, tiny_model_dir):
+    """Tiny random Qwen2-architecture model (rotary positions, grouped KV heads) sharing the tiny tokenizer.
+    OS1 runs on Qwen, whose position handling differs from GPT-2's learned positions."""
+    transformers = pytest.importorskip("transformers", exc_type=ImportError)
+    torch = pytest.importorskip("torch", exc_type=ImportError)
+    import shutil
+
+    d = tmp_path_factory.mktemp("tinyqwen")
+    for f in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+        src = f"{tiny_model_dir}/{f}"
+        try:
+            shutil.copy(src, d / f)
+        except FileNotFoundError:
+            pass
+    tok = transformers.AutoTokenizer.from_pretrained(tiny_model_dir)
+    cfg = transformers.Qwen2Config(vocab_size=len(tok), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                   num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=2048,
+                                   tie_word_embeddings=True)
+    torch.manual_seed(0)
+    transformers.Qwen2ForCausalLM(cfg).save_pretrained(d)
+    return str(d)

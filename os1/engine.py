@@ -68,21 +68,112 @@ class DecisionEngine:
     def model_name(self) -> str:
         return self.be.model
 
-    def answer(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+    def answer(self, state: str | dict, questions: dict[str, Question], batched: bool = True) -> EngineResult:
+        """batched=True: a fixed number of forward passes however many questions there are
+        (shared state, all questions' own tokens together, all options together).
+        batched=False: questions one after another on the shared state (reference path)."""
         if not questions:
             return EngineResult(probs={})
-        be, torch = self.be, self.be.torch
-        t0 = time.perf_counter()
+        if batched:
+            return self._answer_batched(state, questions)
+        return self._answer_sequential(state, questions)
+
+    def _prepare(self, state: str | dict, questions: dict[str, Question]):
+        be = self.be
         prefixes: dict[str, list[int]] = {}
         conts: dict[str, list[list[int]]] = {}
         for qid, q in questions.items():
             prompt, answers = text_prompt(Item(qid, "engine", state, q, 0))
             prefixes[qid] = chat_prefix_ids(be.tok, prompt)
             conts[qid] = [be.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
-
         # Keep at least one own token per question, so each question gets its own last-position logits.
         shared = min(common_prefix_len(list(prefixes.values())), min(map(len, prefixes.values())) - 1)
-        shared = max(shared, 0)
+        return prefixes, conts, max(shared, 0)
+
+    def _answer_batched(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+        be, torch = self.be, self.be.torch
+        dev = be.device
+        t0 = time.perf_counter()
+        prefixes, conts, shared = self._prepare(state, questions)
+        qids = list(prefixes)
+        own = [prefixes[q][shared:] for q in qids]
+        n_own = [len(o) for o in own]
+        Q, Ls = len(qids), max(n_own)
+        pad = be._pad_id()
+        cache_kw = be._cache_kw()
+        with torch.inference_mode():
+            cache = None
+            if shared:
+                out = be.lm(input_ids=torch.tensor([prefixes[qids[0]][:shared]], device=dev), use_cache=True,
+                            **be._keep_last())
+                cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+                cache.batch_repeat_interleave(Q)
+
+            # Pass 2: every question's own tokens in one batch (right-padded).
+            ids = torch.full((Q, Ls), pad, dtype=torch.long)
+            att = torch.zeros((Q, shared + Ls), dtype=torch.long)
+            att[:, :shared] = 1
+            for i, o in enumerate(own):
+                ids[i, : len(o)] = torch.tensor(o)
+                att[i, shared : shared + len(o)] = 1
+            pos = (shared + torch.arange(Ls)).unsqueeze(0).expand(Q, Ls)
+            last = sorted(set(n - 1 for n in n_own))
+            kw = {"logits_to_keep": torch.tensor(last, device=dev)} if be._keep_last() else {}
+            if cache is not None:
+                kw[cache_kw] = cache
+            out = be.lm(input_ids=ids.to(dev), attention_mask=att.to(dev), position_ids=pos.to(dev),
+                        use_cache=True, **kw)
+            logits = out.logits.float()
+            col = {p: (last.index(p) if kw.get("logits_to_keep") is not None else p) for p in last}
+            first_logp = [torch.log_softmax(logits[i, col[n_own[i] - 1]], dim=-1).cpu() for i in range(Q)]
+            qcache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+
+            # Pass 3: every option of every question, in chunks of batch_size rows.
+            rows = [(qi, c) for qi, q in enumerate(qids) for c in conts[q]]
+            scores = [float(first_logp[qi][c[0]]) for qi, c in rows]
+            for s in range(0, len(rows), be.batch_size):
+                chunk = rows[s : s + be.batch_size]
+                Lo = max(len(c) - 1 for _, c in chunk)
+                if Lo == 0:
+                    continue
+                b = len(chunk)
+                oids = torch.full((b, Lo), pad, dtype=torch.long)
+                oatt = torch.zeros((b, shared + Ls + Lo), dtype=torch.long)
+                opos = torch.zeros((b, Lo), dtype=torch.long)
+                for r, (qi, c) in enumerate(chunk):
+                    feed = c[:-1]
+                    oatt[r, : shared + n_own[qi]] = 1  # state + this question's real tokens, not its padding
+                    if feed:
+                        oids[r, : len(feed)] = torch.tensor(feed)
+                        oatt[r, shared + Ls : shared + Ls + len(feed)] = 1
+                    # positions continue from this question's own length, skipping the padding slots
+                    opos[r] = shared + n_own[qi] + torch.arange(Lo)
+                c_rows = copy.deepcopy(qcache)
+                c_rows.batch_select_indices(torch.tensor([qi for qi, _ in chunk], device=dev))
+                ologits = be.lm(input_ids=oids.to(dev), attention_mask=oatt.to(dev), position_ids=opos.to(dev),
+                                use_cache=True, **{cache_kw: c_rows}).logits
+                logp = torch.log_softmax(ologits.float(), dim=-1).cpu()
+                for r, (_, c) in enumerate(chunk):
+                    for j in range(1, len(c)):
+                        scores[s + r] += float(logp[r, j - 1, c[j]])
+
+        probs: dict[str, list[float]] = {}
+        k = 0
+        for q in qids:
+            sc = scores[k : k + len(conts[q])]
+            k += len(conts[q])
+            if any(math.isnan(x) or math.isinf(x) for x in sc):
+                raise FloatingPointError(f"non-finite scores for question {q!r}; retry with dtype float32")
+            m = max(sc)
+            probs[q] = normalize([math.exp(x - m) for x in sc])
+        return EngineResult(probs=probs, shared_tokens=shared,
+                            total_prompt_tokens=sum(map(len, prefixes.values())),
+                            latency_ms=(time.perf_counter() - t0) * 1000.0, extra={"batched": True})
+
+    def _answer_sequential(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+        be, torch = self.be, self.be.torch
+        t0 = time.perf_counter()
+        prefixes, conts, shared = self._prepare(state, questions)
         any_prefix = next(iter(prefixes.values()))
         probs: dict[str, list[float]] = {}
         with torch.inference_mode():
@@ -119,16 +210,18 @@ def question_variants(q: Question, n: int) -> dict[str, Question]:
 def bench(engine: DecisionEngine, items: list[Item], counts: list[int]) -> list[dict[str, float]]:
     rows = []
     for n in counts:
-        sep_ms, eng_ms = [], []
+        sep_ms, eng_ms, bat_ms = [], [], []
         for it in items:
             qs = question_variants(it.question, n)
             t0 = time.perf_counter()
             for qid, q in qs.items():  # what a single-question API does: re-read the state every time
                 engine.be.predict(Item(qid, "bench", it.state, q, 0))
             sep_ms.append((time.perf_counter() - t0) * 1000)
-            eng_ms.append(engine.answer(it.state, qs).latency_ms)
-        rows.append({"questions": n, "separate_ms": statistics.median(sep_ms), "engine_ms": statistics.median(eng_ms),
-                     "speedup": statistics.median(sep_ms) / max(statistics.median(eng_ms), 1e-9)})
+            eng_ms.append(engine.answer(it.state, qs, batched=False).latency_ms)
+            bat_ms.append(engine.answer(it.state, qs, batched=True).latency_ms)
+        sep, eng, bat = (statistics.median(x) for x in (sep_ms, eng_ms, bat_ms))
+        rows.append({"questions": n, "separate_ms": sep, "engine_ms": eng, "batched_ms": bat,
+                     "speedup": sep / max(eng, 1e-9), "batched_speedup": sep / max(bat, 1e-9)})
     return rows
 
 
@@ -151,10 +244,11 @@ def main(argv: list[str] | None = None) -> None:
     del engine_warm
     rows = bench(eng, items, [int(x) for x in a.questions.split(",")])
     print(f"model {eng.model_name}, {len(items)} states from {a.file} (median ms per state)")
-    print("| Questions | Separate prompts (ms) | Shared state (ms) | Speedup |")
-    print("| --- | --- | --- | --- |")
+    print("| Questions | Separate prompts (ms) | Shared state, one by one (ms) | Shared state, batched (ms) | Speedup (batched) |")
+    print("| --- | --- | --- | --- | --- |")
     for r in rows:
-        print(f"| {r['questions']} | {r['separate_ms']:.0f} | {r['engine_ms']:.0f} | {r['speedup']:.2f}x |")
+        print(f"| {r['questions']} | {r['separate_ms']:.0f} | {r['engine_ms']:.0f} | {r['batched_ms']:.0f} "
+              f"| {r['batched_speedup']:.2f}x |")
 
 
 if __name__ == "__main__":
