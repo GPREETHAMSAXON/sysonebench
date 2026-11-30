@@ -40,6 +40,7 @@ class TrainConfig:
     datasets: list[str] = field(default_factory=lambda: ["boolq", "mnli", "ag_news", "clinc150"])
     out: str = "runs/os1-v0"
     max_per_dataset: int = 2000
+    caps: dict[str, int] = field(default_factory=dict)  # per-dataset overrides, e.g. {"tasks_train": 8000}
     max_options: int = 8
     max_prompt_tokens: int = 2048
     epochs: float = 1.0
@@ -113,17 +114,27 @@ def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: st
     return totals + (gathered * mask.to(device)).sum(dim=1)
 
 
-def decision_loss(scores, gold_pos: int, brier_weight: float):
-    """Cross-entropy + Brier on the softmax over option scores. Returns (loss, ce, brier, correct)."""
+def decision_loss(scores, gold_pos: int, brier_weight: float, target=None):
+    """Cross-entropy + Brier on the softmax over option scores. Returns (loss, ce, brier, correct).
+
+    target: optional probability vector over the scored options (a calibrated teacher's soft label,
+    renormalised over the sampled options). Without it the target is one-hot on gold_pos. Both terms
+    are proper scoring rules, so the optimum is the target distribution itself.
+    """
     import torch
 
     logp = torch.log_softmax(scores, dim=0)
     p = logp.exp()
-    onehot = torch.zeros_like(p)
-    onehot[gold_pos] = 1.0
-    ce = -logp[gold_pos]
-    brier = ((p - onehot) ** 2).sum()
-    return ce + brier_weight * brier, float(ce.detach()), float(brier.detach()), int(int(p.detach().argmax()) == gold_pos)
+    if target is None:
+        t = torch.zeros_like(p)
+        t[gold_pos] = 1.0
+    else:
+        t = torch.as_tensor(target, dtype=p.dtype, device=p.device)
+        t = t / t.sum()
+    ce = -(t * logp).sum()
+    brier = ((p - t) ** 2).sum()
+    correct = int(int(p.detach().argmax()) == int(t.argmax()))
+    return ce + brier_weight * brier, float(ce.detach()), float(brier.detach()), correct
 
 
 def load_training_items(cfg: TrainConfig) -> list[Item]:
@@ -133,8 +144,10 @@ def load_training_items(cfg: TrainConfig) -> list[Item]:
         path = Path(cfg.data) / f"{name}.jsonl"
         ds = load_items(path)
         rng.shuffle(ds)
-        items += ds[: cfg.max_per_dataset] if cfg.max_per_dataset else ds
-        print(f"  {name}: {min(len(ds), cfg.max_per_dataset or len(ds))} items from {path}")
+        cap = cfg.caps.get(name, cfg.max_per_dataset)
+        items += ds[:cap] if cap else ds
+        soft = sum(1 for it in ds[:cap or len(ds)] if "soft" in it.meta)
+        print(f"  {name}: {min(len(ds), cap or len(ds))} items from {path}" + (f" ({soft} soft-labelled)" if soft else ""))
     rng.shuffle(items)
     return items
 
@@ -188,7 +201,11 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         idxs, gold_pos = sample_options(len(answers), item.label, cfg.max_options, rng)
         conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
         scores = option_scores(model, prefix, conts, device, pad_id)
-        loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight)
+        soft = item.meta.get("soft")
+        target = [soft[i] for i in idxs] if soft else None
+        if target is not None and sum(target) <= 0:
+            target = None
+        loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
         (loss / cfg.accum).backward()
         for k, v in (("loss", float(loss.detach())), ("ce", ce), ("brier", brier), ("acc", correct)):
             win[k] += v
@@ -233,9 +250,12 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight"):
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype, help="float32 (safe on T4), or bfloat16 on Ampere+ GPUs")
+    p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
     a = p.parse_args(argv)
-    cfg = TrainConfig(**{**vars(a), "datasets": [s.strip() for s in a.datasets.split(",") if s.strip()]})
+    caps = {k.strip(): int(v) for k, v in (kv.split("=") for kv in a.caps.split(",") if kv.strip())}
+    cfg = TrainConfig(**{**vars(a), "caps": caps,
+                         "datasets": [s.strip() for s in a.datasets.split(",") if s.strip()]})
     train(cfg)
 
 

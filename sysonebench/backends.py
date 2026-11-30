@@ -130,7 +130,7 @@ class HFLocalBackend:
     name = "hf"
 
     def __init__(self, model: str, device: str | None = None, batch_size: int = 32,
-                 dtype: str = "auto", prefix_cache: bool = True, **_: Any) -> None:
+                 dtype: str = "auto", prefix_cache: bool = True, quantize: str | None = None, **_: Any) -> None:
         try:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -144,7 +144,22 @@ class HFLocalBackend:
             torch_dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
         else:
             torch_dtype = getattr(torch, dtype)
-        self.lm = AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype).to(self.device).eval()
+        if quantize == "4bit":
+            # Larger teacher models (e.g. 7B) on a 16 GB T4: 4-bit weights, fp16 compute. GPU only.
+            try:
+                from transformers import BitsAndBytesConfig
+            except ImportError as e:  # pragma: no cover
+                raise SystemExit("4-bit loading needs a recent transformers and bitsandbytes") from e
+            if not self.device.startswith("cuda"):
+                raise ValueError("quantize='4bit' needs a CUDA GPU")
+            qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16,
+                                      bnb_4bit_quant_type="nf4")
+            self.lm = AutoModelForCausalLM.from_pretrained(model, quantization_config=qcfg,
+                                                           device_map={"": 0}).eval()
+        elif quantize:
+            raise ValueError(f"unknown quantize={quantize!r}; use '4bit'")
+        else:
+            self.lm = AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype).to(self.device).eval()
         self.batch_size = batch_size
         self.prefix_cache = prefix_cache
 

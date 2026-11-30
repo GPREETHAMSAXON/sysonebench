@@ -171,3 +171,14 @@ def test_runner_records_errors(tmp_path):
 def test_letter_prompt():
     prompt, toks = letter_prompt(_item_choice())
     assert "B. Sports" in prompt and toks == ["A", "B", "C"]
+
+
+def test_msmarco_converter_balanced_and_skips_missing():
+    spec = SPECS["msmarco"]
+    row = {"query": "what is rust", "passages": {"is_selected": [0, 1, 0], "passage_text": ["a", "b", "c"]}}
+    pos = spec.convert(dict(row, _row=0), [])
+    neg = spec.convert(dict(row, _row=1), [])
+    assert pos[2] == 1 and pos[0]["passage"] == "b"
+    assert neg[2] == 0 and neg[0]["passage"] in ("a", "c")
+    assert spec.convert({"query": "q", "passages": {"is_selected": [0], "passage_text": ["x"]}, "_row": 2}, []) is None
+    assert pos[1].type == "noul"

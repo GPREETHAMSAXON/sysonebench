@@ -82,6 +82,25 @@ def _clinc150(row, names):
     )
 
 
+def _msmarco(row, _names):
+    """One query + one passage; half the rows use a passage marked as answering the query,
+    half a passage that does not (chosen by row number, so the sample stays balanced)."""
+    p = row.get("passages") or {}
+    texts, selected = p.get("passage_text") or [], p.get("is_selected") or []
+    pos = [i for i, s in enumerate(selected) if s == 1]
+    neg = [i for i, s in enumerate(selected) if s == 0]
+    want_pos = int(row.get("_row", 0)) % 2 == 0
+    pool = pos if want_pos else neg
+    if not pool or not texts:
+        return None
+    i = pool[int(row.get("_row", 0)) // 2 % len(pool)]
+    return (
+        {"query": row["query"], "passage": texts[i]},
+        Question("noul", "Does the passage contain information that answers the query?"),
+        int(want_pos),
+    )
+
+
 def _yelp(row, names):
     return (
         row["text"],
@@ -102,6 +121,8 @@ SPECS: dict[str, Spec] = {
         Spec("clinc150", "clinc/clinc_oos", "plus", "test", "intent", "assistant", _clinc150),
         Spec("yelp", "Yelp/yelp_review_full", None, "test", "label", "reviews", _yelp,
              ("1 star", "2 stars", "3 stars", "4 stars", "5 stars")),
+        # RAG passage relevance (agent-style decision), Phase 2.
+        Spec("msmarco", "microsoft/ms_marco", "v1.1", "validation", None, "retrieval", _msmarco),
     ]
 }
 

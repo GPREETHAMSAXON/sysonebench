@@ -91,3 +91,18 @@ def test_training_lowers_loss_and_adapter_loads(toy_model_dir, tmp_path):
 def test_os1_backend_requires_adapter(tiny_model_dir):
     with pytest.raises(ValueError):
         OS1Backend(tiny_model_dir, device="cpu")
+
+
+def test_training_with_soft_labels_moves_toward_target(toy_model_dir, tmp_path):
+    q = Question("choice", "Topic?", ["World", "Sports", "Business"])
+    soft = [0.15, 0.7, 0.15]
+    items = [Item(f"s-{i}", "softtoy", f"STATE Sports {i}", q, 1, meta={"soft": soft}) for i in range(8)]
+    write_jsonl(tmp_path / "data" / "softtoy.jsonl", [it.to_dict() for it in items])
+    cfg = TrainConfig(base=toy_model_dir, data=str(tmp_path / "data"), datasets=["softtoy"], out=str(tmp_path / "run"),
+                      max_per_dataset=0, epochs=10, lr=1e-2, accum=2, log_every=16, save_every=0, device="cpu",
+                      lora_r=8, lora_alpha=16, lora_dropout=0.0)
+    train(cfg)
+    be = OS1Backend(toy_model_dir, adapter=str(tmp_path / "run" / "adapter"), device="cpu")
+    p, _ = be.predict(Item("e", "softtoy", "STATE Sports 99", q, 1))
+    assert p.index(max(p)) == 1
+    assert 0.45 < p[1] < 0.9  # learned the soft target (~0.7), not a one-hot certainty
