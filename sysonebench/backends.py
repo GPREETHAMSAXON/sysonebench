@@ -42,6 +42,15 @@ class UniformBackend:
         return [1.0 / n] * n, False
 
 
+def _raw(r: httpx.Response) -> dict[str, Any]:
+    """Status + body of the last HTTP call, kept for `sysonebench probe`."""
+    try:
+        body: Any = r.json()
+    except ValueError:
+        body = r.text[:2000]
+    return {"status": r.status_code, "body": body}
+
+
 def _tok_key(token: str) -> str:
     return token.strip().strip(".:)").lower()
 
@@ -74,6 +83,7 @@ class OpenAICompatBackend:
             "top_logprobs": self.TOP,
         }
         r = self.client.post(f"{self.base_url}/chat/completions", json=body, headers=self.headers)
+        self.last_response = _raw(r)
         r.raise_for_status()
         content = r.json()["choices"][0]["logprobs"]["content"]
         if not content:
@@ -250,6 +260,7 @@ class JevBackend:
 
     def predict(self, item: Item) -> tuple[list[float], bool]:
         r = self.client.post(self.url, json=self.request_body(item), headers=self.headers)
+        self.last_response = _raw(r)
         r.raise_for_status()
         ans = r.json()["answers"]["q"]
         q = item.question

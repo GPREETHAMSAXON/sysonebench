@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import glob
 import sys
 import time
@@ -20,11 +21,22 @@ from .runner import run
 from .schema import load_items
 
 
-def _names(arg: str) -> list[str]:
-    names = list(SPECS) if arg == "all" else [s.strip() for s in arg.split(",") if s.strip()]
-    bad = [n for n in names if n not in SPECS and not n.endswith(".jsonl")]
+def _names(arg: str, data_dir: str | None = None) -> list[str]:
+    """Built-in names, imported names that exist in data_dir, or .jsonl paths.
+
+    "all" means the built-in sets plus anything imported into data_dir.
+    """
+    if arg == "all":
+        names = list(SPECS)
+        if data_dir and Path(data_dir).is_dir():
+            names += sorted(p.stem for p in Path(data_dir).glob("*.jsonl") if p.stem not in SPECS)
+        return names
+    names = [s.strip() for s in arg.split(",") if s.strip()]
+    bad = [n for n in names if n not in SPECS and not n.endswith(".jsonl")
+           and not (data_dir and (Path(data_dir) / f"{n}.jsonl").exists())]
     if bad:
-        raise SystemExit(f"unknown dataset(s) {bad}; choose from {sorted(SPECS)} or pass a .jsonl path")
+        raise SystemExit(f"unknown dataset(s) {bad}; choose from {sorted(SPECS)}, a dataset "
+                         f"imported into {data_dir or 'data'}, or a .jsonl path")
     return names
 
 
@@ -43,7 +55,7 @@ def cmd_run(a: argparse.Namespace) -> None:
         kwargs["batch_size"] = a.batch_size
     backend = make_backend(a.backend, **kwargs)
     total = 0
-    for name in _names(a.datasets):
+    for name in _names(a.datasets, a.data):
         path = Path(name) if name.endswith(".jsonl") else Path(a.data) / f"{name}.jsonl"
         items = load_items(path)[: a.limit] if a.limit else load_items(path)
         t0 = time.perf_counter()
@@ -66,6 +78,50 @@ def cmd_report(a: argparse.Namespace) -> None:
     rows = write_report(paths, a.out)
     print(to_markdown(rows))
     print(f"wrote {a.out} and {Path(a.out).with_suffix('.json')}")
+
+
+def cmd_inspect(a: argparse.Namespace) -> None:
+    from .importer import inspect_records, load_records
+
+    print(inspect_records(load_records(a.file)))
+
+
+def cmd_import(a: argparse.Namespace) -> None:
+    from collections import Counter
+
+    from .importer import import_file
+
+    out, items = import_file(
+        a.file, a.out, name=a.name, state_fields=[s.strip() for s in a.state_fields.split(",") if s.strip()],
+        label_field=a.label_field, instructions=a.instructions, qtype=a.qtype, positive=a.positive,
+        negative=a.negative,
+        labels=[s.strip() for s in a.labels.split(",")] if a.labels else None,
+        domain=a.domain, n=a.n, seed=a.seed,
+    )
+    q = items[0].question
+    counts = Counter(it.label for it in items)
+    names = q.outcome_names()
+    print(f"wrote {out}: {len(items)} items, type {q.type}")
+    print("label balance: " + ", ".join(f"{names[k]}={v}" for k, v in sorted(counts.items())))
+    print("first item:\n" + json.dumps(items[0].to_dict(), ensure_ascii=False, indent=2)[:1500])
+
+
+def cmd_probe(a: argparse.Namespace) -> None:
+    """Send a few items, print the raw HTTP response next to what the parser made of it."""
+    kwargs = {"model": a.model} if a.model else {}
+    if a.base_url:
+        kwargs["base_url"] = a.base_url
+    backend = make_backend(a.backend, **kwargs)
+    for item in load_items(a.file)[: a.n]:
+        print(f"=== {item.id} ({item.question.type}, label={item.question.outcome_names()[item.label]})")
+        try:
+            probs, approx = backend.predict(item)
+            parsed = dict(zip(item.question.outcome_names(), (round(p, 4) for p in probs)))
+            print("parsed:", json.dumps(parsed, ensure_ascii=False), "approx" if approx else "")
+        except Exception as e:
+            print(f"ERROR: {type(e).__name__}: {e}")
+        raw = getattr(backend, "last_response", None)
+        print("raw:", json.dumps(raw, ensure_ascii=False, indent=2)[:3000] if raw else "(no HTTP call recorded)")
 
 
 def cmd_calibrate(a: argparse.Namespace) -> None:
@@ -113,6 +169,35 @@ def main(argv: list[str] | None = None) -> None:
     cal.add_argument("paths", nargs="+", help="prediction .jsonl files or globs")
     cal.add_argument("--out", default="results/calibration.md")
     cal.set_defaults(fn=cmd_calibrate)
+
+    ins = sub.add_parser("inspect", help="show the fields and label values of any data file")
+    ins.add_argument("file")
+    ins.set_defaults(fn=cmd_inspect)
+
+    imp = sub.add_parser("import", help="convert your own labelled file into typed questions")
+    imp.add_argument("file", help=".jsonl, .json, .csv, .tsv or .parquet")
+    imp.add_argument("--name", required=True, help="dataset name, e.g. mcp_guardrail")
+    imp.add_argument("--state-fields", required=True, help="field(s) that form the state, comma separated")
+    imp.add_argument("--label-field", required=True)
+    imp.add_argument("--instructions", required=True, help="the question asked about each state")
+    imp.add_argument("--qtype", default="auto", choices=["auto", "noul", "choice", "score"])
+    imp.add_argument("--positive", default=None, help="noul: the label value that means yes")
+    imp.add_argument("--negative", default=None,
+                     help="collapse many labels to yes/no: this value means no, every other value yes")
+    imp.add_argument("--labels", default=None, help="choice/score: label values in order, comma separated")
+    imp.add_argument("--domain", default="custom")
+    imp.add_argument("--n", type=int, default=1000, help="items to keep after shuffling (0 = all)")
+    imp.add_argument("--seed", type=int, default=0)
+    imp.add_argument("--out", default="data")
+    imp.set_defaults(fn=cmd_import)
+
+    pr = sub.add_parser("probe", help="send a few items to an API backend and show the raw response")
+    pr.add_argument("--backend", required=True, choices=sorted(BACKENDS))
+    pr.add_argument("--model", default=None)
+    pr.add_argument("--base-url", default=None)
+    pr.add_argument("--file", required=True, help="a dataset .jsonl, e.g. data/boolq.jsonl")
+    pr.add_argument("--n", type=int, default=2)
+    pr.set_defaults(fn=cmd_probe)
 
     a = p.parse_args(argv)
     a.fn(a)
