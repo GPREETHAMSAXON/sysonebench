@@ -41,14 +41,20 @@ def _metrics_for(preds: list[Prediction]) -> dict[str, float]:
 
 
 def summarize(paths: list[str | Path]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], list[Prediction]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str], list[Prediction]] = defaultdict(list)
     for path in paths:
         for d in read_jsonl(path):
             p = Prediction.from_dict(d)
-            groups[(p.backend, p.model, p.dataset)].append(p)
+            groups[(p.backend, p.model, p.dataset, p.qtype)].append(p)
+    # Datasets that mix question types (e.g. generated task families) get one row per type:
+    # metrics such as Brier are defined differently for yes/no and multi-option questions.
+    types_per_ds: dict[str, set[str]] = defaultdict(set)
+    for (_, _, ds, qt) in groups:
+        types_per_ds[ds].add(qt)
 
     rows = []
-    for (backend, model, dataset), preds in sorted(groups.items()):
+    for (backend, model, ds, qt), preds in sorted(groups.items()):
+        dataset = f"{ds}:{qt}" if len(types_per_ds[ds]) > 1 else ds
         # Keep the last attempt per (item, run): resumed runs may have retried failures.
         last: dict[tuple[str, int], Prediction] = {}
         for p in preds:

@@ -83,19 +83,33 @@ def _clinc150(row, names):
 
 
 def _msmarco(row, _names):
-    """One query + one passage; half the rows use a passage marked as answering the query,
-    half a passage that does not (chosen by row number, so the sample stays balanced)."""
+    """One query + one passage, balanced by row number.
+
+    Positive: a passage annotators selected as answering the query.
+    Negative: the selected passage of a DIFFERENT query (row["_other_passage"], attached by build()).
+    MS MARCO's own unselected passages are retrieved candidates that often do answer the query,
+    so using them as "no" gave noisy labels (both models scored ~chance in the first Phase 2 run).
+    Without an attached other passage, it falls back to an unselected candidate.
+    """
     p = row.get("passages") or {}
     texts, selected = p.get("passage_text") or [], p.get("is_selected") or []
     pos = [i for i, s in enumerate(selected) if s == 1]
     neg = [i for i, s in enumerate(selected) if s == 0]
     want_pos = int(row.get("_row", 0)) % 2 == 0
-    pool = pos if want_pos else neg
-    if not pool or not texts:
+    if not texts:
         return None
-    i = pool[int(row.get("_row", 0)) // 2 % len(pool)]
+    if want_pos:
+        if not pos:
+            return None
+        passage = texts[pos[int(row.get("_row", 0)) // 2 % len(pos)]]
+    elif row.get("_other_passage"):
+        passage = row["_other_passage"]
+    else:
+        if not neg:
+            return None
+        passage = texts[neg[int(row.get("_row", 0)) // 2 % len(neg)]]
     return (
-        {"query": row["query"], "passage": texts[i]},
+        {"query": row["query"], "passage": passage},
         Question("noul", "Does the passage contain information that answers the query?"),
         int(want_pos),
     )
@@ -174,6 +188,14 @@ def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "e
     random.Random(seed).shuffle(idx)
     picked = sorted(idx[: n * 2])  # oversample: some rows (e.g. unlabeled) get dropped
     rows = [dict(ds[i], _row=i) for i in picked]
+    if name == "msmarco":  # clean negatives: the selected passage of another query
+        def answer_passage(r):
+            p = r.get("passages") or {}
+            texts, sel = p.get("passage_text") or [], p.get("is_selected") or []
+            hits = [t for t, s in zip(texts, sel) if s == 1]
+            return hits[0] if hits else (texts[0] if texts else None)
+        for j, r in enumerate(rows):
+            r["_other_passage"] = answer_passage(rows[(j + 7) % len(rows)])
     items: list[Item] = []
     for row in rows:
         items += convert_rows(spec, [row], names, start=row["_row"], split=hf_split)

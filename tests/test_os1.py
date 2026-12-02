@@ -106,3 +106,29 @@ def test_training_with_soft_labels_moves_toward_target(toy_model_dir, tmp_path):
     p, _ = be.predict(Item("e", "softtoy", "STATE Sports 99", q, 1))
     assert p.index(max(p)) == 1
     assert 0.45 < p[1] < 0.9  # learned the soft target (~0.7), not a one-hot certainty
+
+
+def test_training_survives_out_of_memory_items(toy_model_dir, tmp_path, monkeypatch):
+    import json as _json
+
+    import os1.train as T
+
+    _toy_data(tmp_path)
+    real = T.option_scores
+    calls = {"n": 0}
+    OOM = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
+
+    def flaky(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] in (3, 7):
+            raise OOM("simulated CUDA out of memory")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(T, "option_scores", flaky)
+    cfg = TrainConfig(base=toy_model_dir, data=str(tmp_path / "data"), datasets=["toy", "toy2"], out=str(tmp_path / "run"),
+                      max_per_dataset=0, epochs=2, lr=1e-2, accum=2, log_every=6, save_every=0, device="cpu",
+                      lora_r=8, lora_alpha=16, lora_dropout=0.0)
+    T.train(cfg)
+    h = _json.loads((tmp_path / "run" / "history.json").read_text())
+    assert h["skipped_out_of_memory"] == 2
+    assert (tmp_path / "run" / "adapter" / "adapter_config.json").exists()

@@ -190,7 +190,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
 
     history: list[dict[str, float]] = []
     win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-    skipped, t0 = 0, time.perf_counter()
+    skipped, oom, t0 = 0, 0, time.perf_counter()
+    OOM_ERRORS = (getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError),)
     order = [items[i % len(items)] for i in range(n_items)]
     for step_i, item in enumerate(order, start=1):
         prompt, answers = text_prompt(item)
@@ -200,13 +201,23 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             continue
         idxs, gold_pos = sample_options(len(answers), item.label, cfg.max_options, rng)
         conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
-        scores = option_scores(model, prefix, conts, device, pad_id)
         soft = item.meta.get("soft")
         target = [soft[i] for i in idxs] if soft else None
         if target is not None and sum(target) <= 0:
             target = None
-        loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
-        (loss / cfg.accum).backward()
+        try:
+            scores = option_scores(model, prefix, conts, device, pad_id)
+            loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
+            (loss / cfg.accum).backward()
+        except OOM_ERRORS:
+            # One oversized item (long state x many options) must not end a multi-hour run:
+            # drop it, free its memory, and continue. Counted and reported at the end.
+            oom += 1
+            scores = loss = None
+            opt.zero_grad(set_to_none=True)
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            continue
         for k, v in (("loss", float(loss.detach())), ("ce", ce), ("brier", brier), ("acc", correct)):
             win[k] += v
         win["n"] += 1
@@ -231,9 +242,12 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
 
     model.save_pretrained(out / "adapter")
     tok.save_pretrained(out / "adapter")
-    (out / "history.json").write_text(json.dumps({"history": history, "skipped_long_prompts": skipped}, indent=2),
-                                      encoding="utf-8")
-    print(f"saved adapter to {out / 'adapter'} (skipped {skipped} prompts longer than {cfg.max_prompt_tokens} tokens)")
+    (out / "history.json").write_text(json.dumps({"history": history, "skipped_long_prompts": skipped,
+                                                  "skipped_out_of_memory": oom}, indent=2), encoding="utf-8")
+    print(f"saved adapter to {out / 'adapter'} (skipped {skipped} prompts longer than {cfg.max_prompt_tokens} tokens, "
+          f"{oom} items that ran out of memory)")
+    if oom > 0.01 * max(1, n_items):
+        print(f"WARNING: {oom} items ran out of memory (>1%); lower --max-prompt-tokens or --max-options")
     return history
 
 

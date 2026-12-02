@@ -201,15 +201,25 @@ def calibrate_group(preds: list[Prediction]) -> dict[str, Any] | None:
 
 
 def calibration_table(paths: list[str | Path]) -> list[dict[str, Any]]:
-    groups: dict[tuple[str, str, str], list[Prediction]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str, int], list[Prediction]] = defaultdict(list)
     for path in paths:
         for d in read_jsonl(path):
             p = Prediction.from_dict(d)
-            groups[(p.backend, p.model, p.dataset)].append(p)
+            k = len(p.probs) if p.probs else 0
+            groups[(p.backend, p.model, p.dataset, p.qtype, k)].append(p)
+    # A dataset can mix question types and option counts (generated task families); calibration
+    # needs a fixed number of outcomes, so each (type, option count) is calibrated on its own.
+    shapes_per_ds: dict[str, set[tuple[str, int]]] = defaultdict(set)
+    for (_, _, ds, qt, k) in groups:
+        if k:
+            shapes_per_ds[ds].add((qt, k))
     rows = []
-    for (backend, model, dataset), preds in sorted(groups.items()):
+    for (backend, model, ds, qt, k), preds in sorted(groups.items()):
+        if not k:
+            continue
         res = calibrate_group(preds)
         if res:
+            dataset = f"{ds}:{qt}/{k}" if len(shapes_per_ds[ds]) > 1 else ds
             rows.append({"backend": backend, "model": model, "dataset": dataset, **res})
     return rows
 

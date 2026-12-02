@@ -182,3 +182,27 @@ def test_msmarco_converter_balanced_and_skips_missing():
     assert neg[2] == 0 and neg[0]["passage"] in ("a", "c")
     assert spec.convert({"query": "q", "passages": {"is_selected": [0], "passage_text": ["x"]}, "_row": 2}, []) is None
     assert pos[1].type == "noul"
+    clean = spec.convert(dict(row, _row=1, _other_passage="passage about another query"), [])
+    assert clean[2] == 0 and clean[0]["passage"] == "passage about another query"
+
+
+def test_report_and_calibrate_split_mixed_question_types(tmp_path):
+    from sysonebench.calibrate import calibration_table
+    from sysonebench.schema import Prediction
+
+    rng = np.random.default_rng(0)
+    preds = []
+    for i in range(60):
+        p = float(rng.uniform(0.05, 0.95))
+        preds.append(Prediction(f"n{i}", "tasks", "noul", int(rng.uniform() < p), "hf", "m", 0, [1 - p, p], 1.0).to_dict())
+        q = rng.dirichlet(np.ones(4)).tolist()
+        preds.append(Prediction(f"c{i}", "tasks", "choice", int(rng.integers(4)), "hf", "m", 0, q, 1.0).to_dict())
+        s = rng.dirichlet(np.ones(5)).tolist()
+        preds.append(Prediction(f"s{i}", "tasks", "score", int(rng.integers(5)), "hf", "m", 0, s, 1.0).to_dict())
+    write_jsonl(tmp_path / "p.jsonl", preds)
+    rows = summarize([tmp_path / "p.jsonl"])
+    assert {r["dataset"] for r in rows} == {"tasks:noul", "tasks:choice", "tasks:score"}
+    assert all(r["brier"] <= 2.0 for r in rows)
+    assert next(r for r in rows if r["dataset"] == "tasks:noul")["brier"] <= 1.0
+    cal = calibration_table([tmp_path / "p.jsonl"])  # used to crash on mixed option counts
+    assert {r["dataset"] for r in cal} == {"tasks:noul/2", "tasks:choice/4", "tasks:score/5"}
