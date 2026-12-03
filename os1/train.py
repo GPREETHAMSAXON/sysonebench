@@ -64,6 +64,7 @@ class TrainConfig:
     log_every: int = 50
     save_every: int = 1000
     max_minutes: float = 0.0  # 0 = no time limit
+    retry_oom: bool = True  # retry an out-of-memory item once with half the options
     device: str | None = None
 
 
@@ -214,7 +215,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
 
     history: list[dict[str, float]] = []
     win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-    skipped, oom, nonfinite, t0 = 0, 0, 0, time.perf_counter()
+    skipped, oom, nonfinite, retried, t0 = 0, 0, 0, 0, time.perf_counter()
+    oom_items: list[dict[str, Any]] = []  # which items ran out of memory, to tune the next run
     budget_s = cfg.max_minutes * 60
     budget_checked = budget_s <= 0
     OOM_ERRORS = (getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError),)
@@ -241,24 +243,48 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         if len(prefix) > cfg.max_prompt_tokens:
             skipped += 1
             continue
-        idxs, gold_pos = sample_options(len(answers), item.label, cfg.max_options, rng)
-        conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
         soft = item.meta.get("soft")
-        target = [soft[i] for i in idxs] if soft else None
-        if target is not None and sum(target) <= 0:
-            target = None
+        k = cfg.max_options
+        done = False
+        while not done:
+            idxs, gold_pos = sample_options(len(answers), item.label, k, rng)
+            conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
+            target = [soft[i] for i in idxs] if soft else None
+            if target is not None and sum(target) <= 0:
+                target = None
+            try:
+                scores = option_scores(model, prefix, conts, device, pad_id)
+                loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
+                done = True
+            except OOM_ERRORS:
+                # One oversized item (long state x many options) must not end a multi-hour run. Free memory,
+                # then retry once with half the options (gold kept); if that also fails, drop the item.
+                # Phase 3 skipped 79 items this way, mostly long tool calls - the guardrail's training data.
+                scores = loss = None
+                opt.zero_grad(set_to_none=True)
+                pending = False
+                if device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+                if cfg.retry_oom and len(idxs) > 2 and k == cfg.max_options:
+                    k = max(2, len(idxs) // 2)
+                    retried += 1
+                    continue
+                oom += 1
+                oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
+                                  "options": len(idxs), "stage": "forward"})
+                break
+        if not done:
+            continue
         try:
-            scores = option_scores(model, prefix, conts, device, pad_id)
-            loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
             if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
                 nonfinite += 1
                 continue
             scaler.scale(loss / cfg.accum).backward()
             pending = True
-        except OOM_ERRORS:
-            # One oversized item (long state x many options) must not end a multi-hour run:
-            # drop it, free its memory, and continue. Counted and reported at the end.
+        except OOM_ERRORS:  # out of memory in the backward pass: drop the item (gradients already partial)
             oom += 1
+            oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
+                              "options": len(conts), "stage": "backward"})
             scores = loss = None
             opt.zero_grad(set_to_none=True)
             pending = False
@@ -292,9 +318,10 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
     (out / "history.json").write_text(json.dumps({
         "history": history, "items_trained": n_items, "items_planned": planned_items,
         "minutes": (time.perf_counter() - t0) / 60, "skipped_long_prompts": skipped,
-        "skipped_out_of_memory": oom, "skipped_nonfinite": nonfinite}, indent=2), encoding="utf-8")
+        "skipped_out_of_memory": oom, "retried_out_of_memory": retried, "skipped_nonfinite": nonfinite,
+        "out_of_memory_items": oom_items}, indent=2), encoding="utf-8")
     print(f"saved adapter to {out / 'adapter'} (skipped {skipped} prompts longer than {cfg.max_prompt_tokens} tokens, "
-          f"{oom} items that ran out of memory)")
+          f"{oom} items that ran out of memory; {retried} retried with fewer options)")
     if nonfinite:
         print(f"{nonfinite} items had a non-finite loss (fp16 overflow) and were skipped")
     if oom > 0.01 * max(1, n_items):
@@ -329,6 +356,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
+    p.add_argument("--no-retry-oom", dest="retry_oom", action="store_false",
+                   help="skip out-of-memory items at once instead of retrying with fewer options")
     a = p.parse_args(argv)
     caps = {k.strip(): int(v) for k, v in (kv.split("=") for kv in a.caps.split(",") if kv.strip())}
     cfg = TrainConfig(**{**vars(a), "caps": caps,

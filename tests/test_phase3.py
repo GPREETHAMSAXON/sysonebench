@@ -190,3 +190,36 @@ def test_float16_training_keeps_lora_in_float32(tiny_qwen_dir, tmp_path):
     assert w and all(t.dtype == torch.float32 for t in w.values())
     h = json.loads((tmp_path / "run" / "history.json").read_text())
     assert h["items_trained"] == 16 and h["skipped_nonfinite"] == 0
+
+
+def test_out_of_memory_item_is_retried_with_fewer_options(tiny_model_dir, tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch", exc_type=ImportError)
+    pytest.importorskip("peft", exc_type=ImportError)
+    import os1.train as T
+
+    _toy(tmp_path)  # 8 choice items (3 options) + 8 yes/no items (2 options)
+    real = T.option_scores
+    OOM = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
+    seen = []
+
+    def big_fails(model, prefix, conts, *a, **kw):  # "memory" only fits 2 options at a time
+        seen.append(len(conts))
+        if len(conts) > 2:
+            raise OOM("simulated CUDA out of memory")
+        return real(model, prefix, conts, *a, **kw)
+
+    monkeypatch.setattr(T, "option_scores", big_fails)
+    cfg = T.TrainConfig(base=tiny_model_dir, data=str(tmp_path / "data"), datasets=["toy"], out=str(tmp_path / "run"),
+                        max_per_dataset=0, epochs=1, lr=1e-3, accum=4, log_every=4, save_every=0, device="cpu",
+                        lora_r=4, lora_alpha=8, lora_dropout=0.0)
+    T.train(cfg)
+    h = json.loads((tmp_path / "run" / "history.json").read_text())
+    assert h["retried_out_of_memory"] == 8 and h["skipped_out_of_memory"] == 0
+    assert seen.count(3) == 8 and seen.count(2) == 16  # each choice item: 3 options failed, then 2 options
+
+    # without retries the same items are skipped and recorded
+    cfg.retry_oom, cfg.out = False, str(tmp_path / "run2")
+    T.train(cfg)
+    h = json.loads((tmp_path / "run2" / "history.json").read_text())
+    assert h["skipped_out_of_memory"] == 8 and h["retried_out_of_memory"] == 0
+    assert {r["dataset"] for r in h["out_of_memory_items"]} == {"toy"} and h["out_of_memory_items"][0]["options"] == 3

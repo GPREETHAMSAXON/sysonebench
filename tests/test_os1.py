@@ -127,7 +127,7 @@ def test_training_survives_out_of_memory_items(toy_model_dir, tmp_path, monkeypa
     monkeypatch.setattr(T, "option_scores", flaky)
     cfg = TrainConfig(base=toy_model_dir, data=str(tmp_path / "data"), datasets=["toy", "toy2"], out=str(tmp_path / "run"),
                       max_per_dataset=0, epochs=2, lr=1e-2, accum=2, log_every=6, save_every=0, device="cpu",
-                      lora_r=8, lora_alpha=16, lora_dropout=0.0)
+                      lora_r=8, lora_alpha=16, lora_dropout=0.0, retry_oom=False)  # retries: test_phase3
     T.train(cfg)
     h = _json.loads((tmp_path / "run" / "history.json").read_text())
     assert h["skipped_out_of_memory"] == 2
