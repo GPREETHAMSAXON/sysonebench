@@ -14,6 +14,14 @@ sampled wrong ones; evaluation always scores every option.
     python -m os1.train --base Qwen/Qwen2.5-1.5B-Instruct --data data_train \\
         --datasets boolq,mnli,ag_news,clinc150,mcp_train,mcp_train_unsafe \\
         --max-per-dataset 2000 --out runs/os1-v0
+
+Phase 3 (3B on a 16 GB T4): --dtype float16 keeps the frozen base in half precision and the LoRA
+weights in float32, with dynamic loss scaling so small fp16 gradients do not underflow.
+--max-minutes time-boxes the run: after a short warm-up it measures seconds per item and shortens
+the run (and its learning-rate schedule, so it still decays to zero) to fit the budget.
+
+    python -m os1.train --base Qwen/Qwen2.5-3B-Instruct --dtype float16 --max-prompt-tokens 1536 \\
+        --max-minutes 130 --data data_train --datasets ... --out runs/os1-3b
 """
 
 from __future__ import annotations
@@ -55,6 +63,7 @@ class TrainConfig:
     seed: int = 0
     log_every: int = 50
     save_every: int = 1000
+    max_minutes: float = 0.0  # 0 = no time limit
     device: str | None = None
 
 
@@ -152,6 +161,14 @@ def load_training_items(cfg: TrainConfig) -> list[Item]:
     return items
 
 
+def fit_items_to_budget(n_items: int, done: int, elapsed_s: float, budget_s: float, margin: float = 0.97) -> int:
+    """How many items fit in the time budget, given the measured rate so far (never fewer than done + 1)."""
+    if budget_s <= 0 or done <= 0:
+        return n_items
+    rate = elapsed_s / done
+    return max(done + 1, min(n_items, int(budget_s * margin / rate)))
+
+
 # ---------- training ----------
 
 def train(cfg: TrainConfig) -> list[dict[str, float]]:
@@ -173,27 +190,52 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
     lm = AutoModelForCausalLM.from_pretrained(cfg.base, dtype=getattr(torch, cfg.dtype)).to(device)
     model = get_peft_model(lm, LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
                                           target_modules="all-linear", task_type="CAUSAL_LM"))
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    for p in trainable:  # LoRA weights always train in float32, whatever the base dtype
+        p.data = p.data.float()
+    fp16 = cfg.dtype == "float16"
+    scaler = torch.amp.GradScaler("cuda" if device.startswith("cuda") else "cpu", init_scale=2.0**10, enabled=fp16)
     model.print_trainable_parameters()
     model.train()
 
     items = load_training_items(cfg)
     n_items = int(len(items) * cfg.epochs)
-    total_steps = max(1, math.ceil(n_items / cfg.accum))
-    warm = max(1, int(total_steps * cfg.warmup_frac))
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=cfg.lr, weight_decay=0.0)
-    def lr_factor(s: int) -> float:  # linear warmup, then linear decay to 0
+    planned_items = n_items
+    sched_state = {"total": max(1, math.ceil(n_items / cfg.accum))}
+    warm = max(1, int(sched_state["total"] * cfg.warmup_frac))
+    opt = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
+    def lr_factor(s: int) -> float:  # linear warmup, then linear decay to 0 (total can shrink to fit --max-minutes)
+        total = sched_state["total"]
         if s < warm:
             return (s + 1) / warm
-        return max(0.0, (total_steps - s) / max(1, total_steps - warm))
+        return max(0.0, (total - s) / max(1, total - warm))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_factor)
 
     history: list[dict[str, float]] = []
     win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-    skipped, oom, t0 = 0, 0, time.perf_counter()
+    skipped, oom, nonfinite, t0 = 0, 0, 0, time.perf_counter()
+    budget_s = cfg.max_minutes * 60
+    budget_checked = budget_s <= 0
     OOM_ERRORS = (getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError),)
     order = [items[i % len(items)] for i in range(n_items)]
+    pending = False  # gradients accumulated since the last optimizer step
     for step_i, item in enumerate(order, start=1):
+        if step_i > n_items:
+            break
+        el = time.perf_counter() - t0
+        if not budget_checked and step_i > min(200, max(1, n_items // 20)):
+            new_n = fit_items_to_budget(n_items, step_i - 1, el, budget_s)
+            if new_n < n_items:
+                print(f"time box: {el / (step_i - 1):.2f}s/item, {cfg.max_minutes:.0f} min fit {new_n} of {n_items} items",
+                      flush=True)
+                n_items = new_n
+                sched_state["total"] = max(warm + 1, math.ceil(n_items / cfg.accum))
+            budget_checked = True
+        if budget_s > 0 and el > budget_s:
+            print(f"time box: stopping at item {step_i - 1} ({el / 60:.0f} min)", flush=True)
+            n_items = step_i - 1
+            break
         prompt, answers = text_prompt(item)
         prefix = chat_prefix_ids(tok, prompt)
         if len(prefix) > cfg.max_prompt_tokens:
@@ -208,13 +250,18 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         try:
             scores = option_scores(model, prefix, conts, device, pad_id)
             loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
-            (loss / cfg.accum).backward()
+            if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
+                nonfinite += 1
+                continue
+            scaler.scale(loss / cfg.accum).backward()
+            pending = True
         except OOM_ERRORS:
             # One oversized item (long state x many options) must not end a multi-hour run:
             # drop it, free its memory, and continue. Counted and reported at the end.
             oom += 1
             scores = loss = None
             opt.zero_grad(set_to_none=True)
+            pending = False
             if device.startswith("cuda"):
                 torch.cuda.empty_cache()
             continue
@@ -222,10 +269,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             win[k] += v
         win["n"] += 1
         if step_i % cfg.accum == 0 or step_i == n_items:
-            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
-            opt.step()
-            sched.step()
-            opt.zero_grad(set_to_none=True)
+            _optimizer_step(scaler, opt, sched, trainable)
+            pending = False
         if step_i % cfg.log_every == 0 or step_i == n_items:
             n = max(1, win["n"])
             el = time.perf_counter() - t0
@@ -240,15 +285,32 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         if cfg.save_every and step_i % cfg.save_every == 0:
             model.save_pretrained(out / "adapter")  # checkpoint in case the session ends early
 
+    if pending:  # the time box stopped mid-accumulation
+        _optimizer_step(scaler, opt, sched, trainable)
     model.save_pretrained(out / "adapter")
     tok.save_pretrained(out / "adapter")
-    (out / "history.json").write_text(json.dumps({"history": history, "skipped_long_prompts": skipped,
-                                                  "skipped_out_of_memory": oom}, indent=2), encoding="utf-8")
+    (out / "history.json").write_text(json.dumps({
+        "history": history, "items_trained": n_items, "items_planned": planned_items,
+        "minutes": (time.perf_counter() - t0) / 60, "skipped_long_prompts": skipped,
+        "skipped_out_of_memory": oom, "skipped_nonfinite": nonfinite}, indent=2), encoding="utf-8")
     print(f"saved adapter to {out / 'adapter'} (skipped {skipped} prompts longer than {cfg.max_prompt_tokens} tokens, "
           f"{oom} items that ran out of memory)")
+    if nonfinite:
+        print(f"{nonfinite} items had a non-finite loss (fp16 overflow) and were skipped")
     if oom > 0.01 * max(1, n_items):
         print(f"WARNING: {oom} items ran out of memory (>1%); lower --max-prompt-tokens or --max-options")
     return history
+
+
+def _optimizer_step(scaler, opt, sched, params) -> None:
+    import torch
+
+    scaler.unscale_(opt)  # no-op scaling when the scaler is disabled (float32 / bfloat16)
+    torch.nn.utils.clip_grad_norm_(params, 1.0)
+    scaler.step(opt)  # skipped automatically if fp16 gradients overflowed
+    scaler.update()
+    sched.step()
+    opt.zero_grad(set_to_none=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -261,9 +323,10 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("max_per_dataset", "max_options", "max_prompt_tokens", "accum", "lora_r", "lora_alpha",
                  "seed", "log_every", "save_every"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(d, name))
-    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight"):
+    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes"):
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
-    p.add_argument("--dtype", default=d.dtype, help="float32 (safe on T4), or bfloat16 on Ampere+ GPUs")
+    p.add_argument("--dtype", default=d.dtype,
+                   help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
     a = p.parse_args(argv)

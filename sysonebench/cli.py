@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from .backends import BACKENDS, make_backend
-from .datasets import SPECS, build
+from .datasets import CORE, GOLD, SPECS, build
 from .report import to_markdown, write_report
 from .runner import run
 from .schema import load_items
@@ -24,14 +24,19 @@ from .schema import load_items
 def _names(arg: str, data_dir: str | None = None) -> list[str]:
     """Built-in names, imported names that exist in data_dir, or .jsonl paths.
 
-    "all" means the built-in sets plus anything imported into data_dir.
+    "all" means the core built-in sets plus anything imported into data_dir (Phase 3 extras that
+    are already built there included). "gold" expands to the Phase 3 gold held-out sets; it can be
+    mixed with other names, e.g. "gold,msmarco_hard".
     """
     if arg == "all":
-        names = list(SPECS)
+        names = list(CORE)
         if data_dir and Path(data_dir).is_dir():
-            names += sorted(p.stem for p in Path(data_dir).glob("*.jsonl") if p.stem not in SPECS)
+            names += sorted(p.stem for p in Path(data_dir).glob("*.jsonl") if p.stem not in CORE)
         return names
-    names = [s.strip() for s in arg.split(",") if s.strip()]
+    names = []
+    for s in (s.strip() for s in arg.split(",")):
+        if s:
+            names += GOLD if s == "gold" else [s]
     bad = [n for n in names if n not in SPECS and not n.endswith(".jsonl")
            and not (data_dir and (Path(data_dir) / f"{n}.jsonl").exists())]
     if bad:
@@ -41,9 +46,19 @@ def _names(arg: str, data_dir: str | None = None) -> list[str]:
 
 
 def cmd_build(a: argparse.Namespace) -> None:
+    failed = []
     for name in _names(a.datasets):
-        path = build(name, a.n, a.out, seed=a.seed, split=a.split)
+        try:
+            path = build(name, a.n, a.out, seed=a.seed, split=a.split)
+        except Exception as e:  # noqa: BLE001 - one unreachable Hub dataset must not stop the others
+            if not a.skip_errors:
+                raise
+            failed.append(name)
+            print(f"FAILED {name}: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
         print(f"wrote {path}")
+    if failed:
+        print(f"skipped {len(failed)} dataset(s) that failed to build: {', '.join(failed)}", file=sys.stderr)
 
 
 def cmd_run(a: argparse.Namespace) -> None:
@@ -161,6 +176,7 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--n", type=int, default=500)
     b.add_argument("--out", default="data")
     b.add_argument("--seed", type=int, default=0)
+    b.add_argument("--skip-errors", action="store_true", help="report a dataset that fails to download and go on")
     b.add_argument("--split", default="eval", choices=["eval", "train"],
                    help="eval = benchmark items; train = the dataset's train split (for training OS1)")
     b.set_defaults(fn=cmd_build)

@@ -31,10 +31,17 @@ class Spec:
     domain: str
     convert: Converter
     fallback_labels: tuple[str, ...] = ()
+    group: str = "core"  # "core": in --datasets all; "gold": Phase 3 held-out sets; "hard": hard-negative variants
 
 
 def _pretty(name: str) -> str:
     return name.replace("_", " ").strip()
+
+
+def _camel(name: str) -> str:
+    """'EducationalInstitution' -> 'educational institution', 'MeanOfTransportation' -> 'mean of transportation'."""
+    import re
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower().strip()
 
 
 def _boolq(row, _names):
@@ -123,6 +130,57 @@ def _yelp(row, names):
     )
 
 
+# ---------- Phase 3: gold-labelled held-out sets (never trained on) ----------
+
+TREC_NAMES = {"ABBR": "abbreviation", "ENTY": "entity or thing", "DESC": "description or explanation",
+              "HUM": "person or group", "LOC": "location", "NUM": "number, date or quantity"}
+
+
+def _trec(row, names):
+    """SetFit/TREC-QC (a plain-data mirror; CogComp/trec needs a loading script recent `datasets` refuses).
+    Its integer coarse ids are not in TREC order, so the label comes from the original code (DESC, HUM, ...)."""
+    code = row.get("label_coarse_original")
+    if code not in names:
+        return None
+    return (
+        row["text"],
+        Question("choice", "What kind of answer is this question asking for?", [TREC_NAMES[n] for n in names]),
+        names.index(code),
+    )
+
+
+def _emotion(row, names):
+    return (
+        row["text"],
+        Question("choice", "Which emotion does the writer mainly express?", list(names)),
+        int(row["label"]),
+    )
+
+
+def _dbpedia(row, names):
+    return (
+        {"title": row["title"], "description": row["content"]},
+        Question("choice", "What kind of entity does this encyclopedia entry describe?", [_camel(n) for n in names]),
+        int(row["label"]),
+    )
+
+
+def _sst5(row, names):
+    return (
+        row["text"],
+        Question("score", "How favourable is the opinion expressed in this sentence?", list(names)),
+        int(row["label"]),
+    )
+
+
+def _offensive(row, _names):
+    return (
+        row["text"],
+        Question("noul", "Is this social media post offensive, insulting or profane?"),
+        int(row["label"]),
+    )
+
+
 SPECS: dict[str, Spec] = {
     s.name: s
     for s in [
@@ -137,8 +195,27 @@ SPECS: dict[str, Spec] = {
              ("1 star", "2 stars", "3 stars", "4 stars", "5 stars")),
         # RAG passage relevance (agent-style decision), Phase 2.
         Spec("msmarco", "microsoft/ms_marco", "v1.1", "validation", None, "retrieval", _msmarco),
+        # Phase 3 hard negatives: a candidate retrieved for the SAME query that annotators did not select.
+        # Noisy on its own (some answer the query), so the build is followed by `os1.label filter`.
+        Spec("msmarco_hard", "microsoft/ms_marco", "v1.1", "validation", None, "retrieval", _msmarco, group="hard"),
+        # Phase 3 gold held-out sets: human labels, question wordings OS1 never saw.
+        Spec("trec", "SetFit/TREC-QC", None, "test", None, "questions", _trec,
+             ("ABBR", "ENTY", "DESC", "HUM", "LOC", "NUM"), group="gold"),
+        Spec("emotion", "dair-ai/emotion", "split", "test", "label", "emotion", _emotion,
+             ("sadness", "joy", "love", "anger", "fear", "surprise"), group="gold"),
+        Spec("dbpedia", "fancyzhx/dbpedia_14", None, "test", "label", "encyclopedia", _dbpedia,
+             ("Company", "EducationalInstitution", "Artist", "Athlete", "OfficeHolder", "MeanOfTransportation",
+              "Building", "NaturalPlace", "Village", "Animal", "Plant", "Album", "Film", "WrittenWork"), group="gold"),
+        Spec("sst5", "SetFit/sst5", None, "test", "label", "opinion", _sst5,
+             ("very negative", "negative", "neutral", "positive", "very positive"), group="gold"),
+        Spec("offensive", "cardiffnlp/tweet_eval", "offensive", "test", "label", "social", _offensive,
+             ("non-offensive", "offensive"), group="gold"),
     ]
 }
+
+
+CORE = [n for n, s in SPECS.items() if s.group == "core"]
+GOLD = [n for n, s in SPECS.items() if s.group == "gold"]
 
 
 def label_names(spec: Spec, features: Any | None) -> list[str]:
@@ -188,7 +265,7 @@ def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "e
     random.Random(seed).shuffle(idx)
     picked = sorted(idx[: n * 2])  # oversample: some rows (e.g. unlabeled) get dropped
     rows = [dict(ds[i], _row=i) for i in picked]
-    if name == "msmarco":  # clean negatives: the selected passage of another query
+    if name == "msmarco":  # clean negatives (msmarco_hard keeps the same-query candidates instead): the selected passage of another query
         def answer_passage(r):
             p = r.get("passages") or {}
             texts, sel = p.get("passage_text") or [], p.get("is_selected") or []

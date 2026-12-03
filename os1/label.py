@@ -14,6 +14,13 @@ would teach OS1 that overconfidence back, undoing what the Brier term achieved i
     python -m os1.label label --model Qwen/Qwen2.5-7B-Instruct --quantize 4bit \\
         --temperature-file runs/teacher_T.json --inp data_tasks/tasks_train.jsonl \\
         --out data_train/tasks_train.jsonl --shard 0/2
+
+Phase 3 adds `filter`, for gold-labelled yes/no sets whose "no" items are noisy (MS MARCO hard
+negatives: passages retrieved for the same query that annotators did not select, some of which do
+answer it). Gold labels are KEPT; the teacher only decides which negatives are trustworthy:
+
+    python -m os1.label filter --model Qwen/Qwen2.5-7B-Instruct --quantize 4bit \\
+        --inp data_raw/msmarco_hard.jsonl --out data/msmarco_hard.jsonl --max-yes 0.3 --balance
 """
 
 from __future__ import annotations
@@ -82,6 +89,38 @@ def label_items(engine: DecisionEngine, items: list[Item], temperature: float = 
     return out
 
 
+def filter_negatives(labelled: list[Item], max_yes: float = 0.3, balance: bool = True,
+                     seed: int = 0) -> tuple[list[Item], dict[str, int]]:
+    """Keep every gold positive; keep a gold negative only if the teacher's P(yes) < max_yes.
+
+    Input items carry the teacher's distribution in meta["soft"] (from label_items) and their GOLD label
+    in meta["gold"]. Output items have the gold label back, the teacher's view moved to meta["teacher_soft"]
+    (so os1.train trains on the gold label, not the teacher's), and, with balance, equal yes/no counts.
+    """
+    pos, neg, dropped = [], [], 0
+    for it in labelled:
+        meta = dict(it.meta)
+        soft = meta.pop("soft")
+        gold = int(meta.pop("gold"))
+        meta["teacher_soft"] = soft
+        out = Item(it.id, it.dataset, it.state, it.question, gold, it.domain, meta)
+        if gold == 1:
+            pos.append(out)
+        elif soft[1] < max_yes:
+            neg.append(out)
+        else:
+            dropped += 1
+    stats = {"positives": len(pos), "negatives_kept": len(neg), "negatives_dropped": dropped}
+    if balance:
+        rng = random.Random(seed)
+        k = min(len(pos), len(neg))
+        pos, neg = rng.sample(pos, k), rng.sample(neg, k)
+    out = pos + neg
+    out.sort(key=lambda it: it.id)
+    stats["written"] = len(out)
+    return out, stats
+
+
 def shard(items: list[Item], spec: str | None) -> list[Item]:
     """'i/n': keep the i-th of n shards, splitting by state so a state's questions stay together."""
     if not spec:
@@ -130,10 +169,24 @@ def cmd_label(a: argparse.Namespace) -> None:
     print(f"wrote {n} labelled questions to {a.out}")
 
 
+def cmd_filter(a: argparse.Namespace) -> None:
+    items = shard(load_items(a.inp), a.shard)
+    if any(it.question.type != "noul" for it in items):
+        raise SystemExit("filter is for yes/no (noul) datasets")
+    T = json.loads(Path(a.temperature_file).read_text())["temperature"] if a.temperature_file else a.temperature
+    for it in items:
+        it.meta["gold"] = it.label
+    eng = _engine(a)
+    print(f"teacher-checking {len(items)} gold items with {eng.model_name} (T = {T:.2f})", file=sys.stderr)
+    out, stats = filter_negatives(label_items(eng, items, T), a.max_yes, a.balance)
+    n = write_jsonl(a.out, (it.to_dict() for it in out))
+    print(f"{stats} -> wrote {n} items to {a.out}")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="os1.label", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(required=True)
-    for name, fn in (("temperature", cmd_temperature), ("label", cmd_label)):
+    for name, fn in (("temperature", cmd_temperature), ("label", cmd_label), ("filter", cmd_filter)):
         s = sub.add_parser(name)
         s.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")
         s.add_argument("--quantize", default=None, help="'4bit' for 7B teachers on a T4")
@@ -151,6 +204,9 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--temperature-file", default=None)
             s.add_argument("--temperature", type=float, default=1.0)
             s.add_argument("--shard", default=None, help="i/n, e.g. 0/2 on GPU 0 and 1/2 on GPU 1")
+        if name == "filter":
+            s.add_argument("--max-yes", type=float, default=0.3, help="keep a gold 'no' only if teacher P(yes) is below this")
+            s.add_argument("--balance", action="store_true", help="downsample to equal yes/no counts")
     a = p.parse_args(argv)
     a.fn(a)
 
