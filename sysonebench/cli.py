@@ -100,12 +100,14 @@ def cmd_report(a: argparse.Namespace) -> None:
 
 
 def cmd_fit_calibration(a: argparse.Namespace) -> None:
-    from os1.calibration import fit_calibration_set, to_markdown as cal_md
+    from os1.calibration import fit_calibration_set, load_policy, to_markdown as cal_md
 
     paths = sorted({p for pat in a.paths for p in glob.glob(pat)})
     if not paths:
         raise SystemExit("no prediction files matched")
-    cs = fit_calibration_set(paths, a.data, alpha=a.alpha, min_items=a.min_items)
+    policy = load_policy(a.policy) if a.policy else None
+    cs = fit_calibration_set(paths, a.data, alpha=a.alpha, min_items=a.min_items, policy=policy,
+                             per_answer=a.per_answer)
     cs.save(a.out)
     print(cal_md(cs))
     print(f"wrote {a.out} ({len(cs.entries)} question definitions)")
@@ -212,6 +214,10 @@ def main(argv: list[str] | None = None) -> None:
     fc.add_argument("--data", default="data", help="folder with the dataset .jsonl files the predictions came from")
     fc.add_argument("--alpha", type=float, default=0.05, help="target error rate when acting automatically")
     fc.add_argument("--min-items", type=int, default=50)
+    fc.add_argument("--per-answer", action="store_true",
+                    help="give every answer of every question its own act threshold at --alpha")
+    fc.add_argument("--policy", default=None,
+                    help='JSON file with per-answer error budgets, e.g. {"questions": {"mcp_val_unsafe": {"yes": 0.2, "no": 0.02}}}')
     fc.add_argument("--out", default="calib/calibration.json")
     fc.set_defaults(fn=cmd_fit_calibration)
 

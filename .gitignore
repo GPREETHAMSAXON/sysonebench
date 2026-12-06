@@ -5,3 +5,7 @@ data/
 results/
 .pytest_cache/
 extra_data/
+data1000/
+data_clean/
+runs/
+*.pdf
