@@ -1,0 +1,10 @@
+OS1 / SysOneBench
+Copyright 2026 G. Preetham Saxon
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The Apache-2.0 license covers the source code in this repository. Model weights are not
+included. Adapters trained on Qwen2.5 base models are derivative works of those models and
+follow the base model's license: Qwen2.5-1.5B-Instruct and Qwen2.5-7B-Instruct are released
+under Apache-2.0; Qwen2.5-3B-Instruct is released under the Qwen Research License
+(non-commercial use only).

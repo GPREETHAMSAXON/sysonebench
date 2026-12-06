@@ -328,6 +328,23 @@ Measured, not assumed — details in the project plan.
 
 ---
 
+## License
+
+The code in this repository is licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE).
+
+**Model weights follow their base model's license**, which Apache-2.0 on this code does not change:
+
+| Model | Base | Base license | Commercial use |
+| --- | --- | --- | --- |
+| OS1 v0 / v1 (1.5B) | Qwen2.5-1.5B-Instruct | Apache-2.0 | yes |
+| OS1-3B | Qwen2.5-3B-Instruct | Qwen Research License | **no** (research and evaluation only) |
+| Teacher (labelling only) | Qwen2.5-7B-Instruct | Apache-2.0 | yes |
+
+For a commercially usable model at this size, train OS1 on a base released under Apache-2.0
+(for example Qwen2.5-1.5B or 7B).
+
+---
+
 ## Acknowledgements
 
 Built on [Qwen2.5](https://huggingface.co/Qwen), Hugging Face `transformers`, `peft` and `datasets`,

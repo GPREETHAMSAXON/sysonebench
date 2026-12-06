@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "sysonebench"
 version = "0.1.0"
 description = "Phase 0 of OS1: a benchmark for typed, calibrated decision models (Jev, LLM baselines, OS1)."
+license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=1.26",
