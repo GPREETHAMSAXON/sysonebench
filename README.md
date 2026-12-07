@@ -285,7 +285,8 @@ os1/
   train.py label.py tasks.py
 sysonebench/         benchmark: schema, datasets, backends, metrics, report, CLI
 notebooks/           Kaggle notebooks, one per phase
-scripts/             data audits (teacher softness, MCP label observability)
+scripts/             data audits and the release packager
+model_cards/         Hugging Face model cards for OS1-3B and OS1 v1
 examples/            runnable SDK and guardrail demo
 calib/               calibration files and policy examples
 tests/               120 offline tests (tiny models, no downloads)
@@ -323,7 +324,8 @@ Measured, not assumed — details in the project plan.
 - [x] Python SDK, tool-call guardrail, LangChain integration
 - [ ] Next training run: per-question-type teacher softening, scale extremes, cleaned MCP data with real tool-poisoning examples
 - [ ] Human-labelled check sets for generated question types; 200–300 more safe tool calls
-- [ ] Published adapter weights and model card
+- [x] Model cards (`model_cards/`) and a release packager (`scripts/package_release.py`)
+- [ ] Published adapter weights on the Hugging Face Hub
 - [ ] Head-to-head comparison with Jev on the same benchmark
 
 ---
