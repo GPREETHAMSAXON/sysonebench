@@ -132,18 +132,23 @@ def create_app(engine: DecisionEngine, calibration: CalibrationSet | None = None
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="os1.server", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--backend", default="os1", choices=["hf", "os1"])
-    p.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    p.add_argument("--backend", default="os1", choices=["hf", "os1", "gguf"])
+    p.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct", help="hub id or folder; for gguf, the .gguf file")
     p.add_argument("--adapter", default=None)
     p.add_argument("--calibration", default=None, help="file from `sysonebench fit-calibration`")
     p.add_argument("--dtype", default="auto")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--api-key", default=None, help="require 'Authorization: Bearer <key>'")
+    p.add_argument("--tokenizer", default=None, help="gguf: tokenizer folder (default: the .gguf file's folder)")
+    p.add_argument("--n-ctx", type=int, default=2048, help="gguf: context length")
+    p.add_argument("--threads", type=int, default=None, help="gguf: CPU threads (default: llama.cpp's choice)")
     a = p.parse_args(argv)
     kw: dict[str, Any] = {"dtype": a.dtype}
     if a.backend == "os1":
         kw["adapter"] = a.adapter
+    if a.backend == "gguf":
+        kw = {"tokenizer": a.tokenizer, "n_ctx": a.n_ctx, "n_threads": a.threads}
     engine = DecisionEngine.load(a.backend, a.model, **kw)
     cs = CalibrationSet.load(a.calibration) if a.calibration else None
     import uvicorn

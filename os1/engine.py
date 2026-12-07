@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from sysonebench.backends import HFLocalBackend, chat_prefix_ids, make_backend
+from sysonebench.backends import GGUFBackend, HFLocalBackend, chat_prefix_ids, make_backend
 from sysonebench.prompts import text_prompt
 from sysonebench.schema import Item, Question, load_items, normalize
 
@@ -54,14 +54,14 @@ def common_prefix_len(seqs: list[list[int]]) -> int:
 
 
 class DecisionEngine:
-    def __init__(self, backend: HFLocalBackend) -> None:
+    def __init__(self, backend: HFLocalBackend | GGUFBackend) -> None:
         self.be = backend
 
     @classmethod
     def load(cls, backend: str, model: str, **kwargs: Any) -> "DecisionEngine":
         be = make_backend(backend, model=model, **kwargs)
-        if not isinstance(be, HFLocalBackend):
-            raise ValueError("the engine runs local model backends (hf, os1)")
+        if not isinstance(be, (HFLocalBackend, GGUFBackend)):
+            raise ValueError("the engine runs local model backends (hf, os1, gguf)")
         return cls(be)
 
     @property
@@ -74,6 +74,8 @@ class DecisionEngine:
         batched=False: questions one after another on the shared state (reference path)."""
         if not questions:
             return EngineResult(probs={})
+        if isinstance(self.be, GGUFBackend):  # llama.cpp re-uses its own KV cache across questions
+            return self._answer_gguf(state, questions)
         if batched:
             return self._answer_batched(state, questions)
         return self._answer_sequential(state, questions)
@@ -195,6 +197,21 @@ class DecisionEngine:
                     raise FloatingPointError(f"non-finite scores for question {qid!r}; retry with dtype float32")
                 m = max(scores)
                 probs[qid] = normalize([math.exp(x - m) for x in scores])
+        return EngineResult(probs=probs, shared_tokens=shared,
+                            total_prompt_tokens=sum(map(len, prefixes.values())),
+                            latency_ms=(time.perf_counter() - t0) * 1000.0)
+
+
+    def _answer_gguf(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+        t0 = time.perf_counter()
+        prefixes, conts, shared = self._prepare(state, questions)
+        probs: dict[str, list[float]] = {}
+        for qid, prefix in prefixes.items():
+            scores = self.be.score_options(prefix, conts[qid])
+            if any(math.isnan(x) or math.isinf(x) for x in scores):
+                raise FloatingPointError(f"non-finite scores for question {qid!r}")
+            m = max(scores)
+            probs[qid] = normalize([math.exp(x - m) for x in scores])
         return EngineResult(probs=probs, shared_tokens=shared,
                             total_prompt_tokens=sum(map(len, prefixes.values())),
                             latency_ms=(time.perf_counter() - t0) * 1000.0)

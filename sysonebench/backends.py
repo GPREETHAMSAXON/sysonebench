@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -482,3 +483,89 @@ class OS1Backend(HFLocalBackend):
 
 
 BACKENDS["os1"] = OS1Backend
+
+
+# ---------------------------------------------------------------------------
+# GGUF / llama.cpp: the same option-likelihood readout on CPU with quantized weights.
+# Tokenisation and the chat prompt come from the Hugging Face tokenizer (the same
+# chat_prefix_ids the model was trained and evaluated with); llama.cpp only runs the
+# network. Token ids are passed directly, so text-level re-tokenisation cannot drift.
+# ---------------------------------------------------------------------------
+
+class GGUFBackend:
+    """Option likelihoods from a GGUF model through llama-cpp-python (pip install llama-cpp-python).
+
+    model: path to the .gguf file (an OS1 adapter merged into its base, see scripts/export_gguf.py).
+    tokenizer: Hugging Face tokenizer folder or hub id; default: the .gguf file's own folder,
+    where export_gguf.py puts the tokenizer files.
+
+    The state prefix is evaluated once; each option then re-uses the KV cache up to the
+    longest common prefix with what was evaluated last, so several questions about the same
+    state and every option of a question share the work.
+    """
+
+    name = "gguf"
+
+    def __init__(self, model: str, tokenizer: str | None = None, n_ctx: int = 2048, n_threads: int | None = None,
+                 n_batch: int = 512, **_: Any) -> None:
+        try:
+            from llama_cpp import Llama
+        except ImportError as e:  # pragma: no cover - optional extra
+            raise SystemExit("pip install llama-cpp-python for the gguf backend") from e
+        from transformers import AutoTokenizer
+
+        path = Path(model)
+        if not path.is_file():
+            raise FileNotFoundError(f"GGUF file not found: {model}")
+        self.tok = AutoTokenizer.from_pretrained(tokenizer or str(path.parent))
+        self.llm = Llama(model_path=str(path), n_ctx=n_ctx, n_batch=n_batch, n_threads=n_threads,
+                         logits_all=True, verbose=False)
+        self.n_ctx = n_ctx
+        self.model = f"gguf:{path.stem}"
+
+    def _eval(self, ids: list[int]) -> None:
+        """Make the llama context hold exactly `ids`, re-using the longest cached prefix."""
+        llm = self.llm
+        if len(ids) > self.n_ctx:
+            raise ValueError(f"prompt of {len(ids)} tokens exceeds n_ctx={self.n_ctx}")
+        have = llm.input_ids[: llm.n_tokens].tolist()
+        n = 0
+        for a, b in zip(have, ids):
+            if a != b:
+                break
+            n += 1
+        n = min(n, len(ids) - 1)  # always evaluate at least one token so its logits are fresh
+        llm.n_tokens = n
+        llm.eval(ids[n:])
+
+    def _logprob_rows(self, start: int, stop: int):
+        import numpy as np
+
+        rows = np.asarray(self.llm.scores[start:stop], dtype=np.float64)
+        m = rows.max(axis=1, keepdims=True)
+        return rows - m - np.log(np.exp(rows - m).sum(axis=1, keepdims=True))
+
+    def score_options(self, prefix: list[int], conts: list[list[int]]) -> list[float]:
+        """Sum of log P(option tokens | prefix) for each option."""
+        out = []
+        for c in conts:
+            if not c:
+                raise ValueError("empty option")
+            ids = list(prefix) + list(c)
+            self._eval(ids)
+            lp = self._logprob_rows(len(prefix) - 1, len(ids) - 1)  # row j predicts token j + 1
+            out.append(float(sum(lp[i, tok] for i, tok in enumerate(c))))
+        return out
+
+    def predict(self, item: Item) -> tuple[list[float], bool]:
+        prompt, answers = text_prompt(item)
+        prefix = chat_prefix_ids(self.tok, prompt)
+        conts = [self.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
+        scores = self.score_options(prefix, conts)
+        if any(math.isnan(x) or math.isinf(x) for x in scores):
+            raise FloatingPointError("non-finite option scores from the GGUF model")
+        m = max(scores)
+        return normalize([math.exp(x - m) for x in scores]), False
+
+
+BACKENDS["gguf"] = GGUFBackend

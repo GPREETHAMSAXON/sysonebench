@@ -173,6 +173,22 @@ The SDK needs only `httpx`. Transient server errors are retried; client errors a
 
 A runnable demo: `python examples/guardrail_quickstart.py --url http://127.0.0.1:8000`.
 
+### 4. CPU serving with GGUF (laptops)
+
+In full precision the 3B model needs about 12 GB of RAM. Exported to GGUF and run by llama.cpp,
+the same model fits in a few GB:
+
+```bash
+pip install -e ".[hf,serve,gguf]"
+python -m os1.server --backend gguf --model gguf/os1-v1/os1-v1-q8_0.gguf \
+    --calibration gguf/os1-v1/calibration.json --port 8000
+```
+
+Export with `scripts/export_gguf.py` (merge the adapter, convert, optionally quantize to Q4_K_M), or run
+`notebooks/kaggle_gguf_export.ipynb`, which exports both published models and measures how closely
+each GGUF file agrees with the full-precision model. Scoring is identical in method: the prompt and
+option tokens come from the same tokenizer, and llama.cpp only runs the network.
+
 ---
 
 ## Guarding agent tool calls

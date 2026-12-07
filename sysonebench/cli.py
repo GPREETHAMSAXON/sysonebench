@@ -68,7 +68,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     if a.backend in ("hf", "guardrail"):
         kwargs["dtype"] = a.dtype
         kwargs["batch_size"] = a.batch_size
-    if a.backend == "guardrail" and a.tokenizer:
+    if a.backend in ("guardrail", "gguf") and a.tokenizer:
         kwargs["tokenizer"] = a.tokenizer
     if a.backend == "os1":
         kwargs.update(dtype=a.dtype, batch_size=a.batch_size, adapter=a.adapter)
@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--concurrency", type=int, default=1, help="keep 1 when measuring latency")
     r.add_argument("--dtype", default="auto", help="hf backend: auto (float32 on CPU, float16 on GPU), float32, float16, bfloat16")
     r.add_argument("--batch-size", type=int, default=32, help="hf/guardrail: options scored per forward pass")
-    r.add_argument("--tokenizer", default=None, help="guardrail: tokenizer repo (default Qwen/Qwen2.5-1.5B-Instruct)")
+    r.add_argument("--tokenizer", default=None, help="guardrail: tokenizer repo (default Qwen/Qwen2.5-1.5B-Instruct); gguf: tokenizer folder (default: next to the .gguf)")
     r.add_argument("--adapter", default=None, help="os1: folder of a trained adapter, e.g. runs/os1-v0/adapter")
     r.add_argument("--out", required=True)
     r.set_defaults(fn=cmd_run)
