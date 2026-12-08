@@ -124,6 +124,19 @@ Accuracy shown; calibration error (ECE) where noted.
 Latency on an NVIDIA T4: about 100 ms per request (p50, BoolQ). On CPU the 3B model needs about 12 GB of
 RAM in full precision.
 
+### CPU / GGUF
+
+The merged model is also exported to GGUF for llama.cpp (`saxonx/os1-3b-gguf`, currently private). It is served with
+`python -m os1.server --backend gguf --model <file>.gguf --calibration calibration.json`.
+Results on the 1,400-question benchmark:
+
+| Format | Size | Same answer as full model | Accuracy (full → GGUF) | Kaggle CPU, per question |
+| --- | --- | --- | --- | --- |
+| Q8_0 | 3.29 GB | 98.9% | 0.752 → 0.750 | 7.0 s |
+| Q4_K_M | 1.93 GB | 94.9% | 0.752 → 0.735 | 5.0 s |
+
+Use Q8_0 with the calibration file; Q4_K_M changes about 5% of answers.
+
 ## Training
 
 - **Base:** Qwen2.5-3B-Instruct, frozen in fp16; LoRA weights in fp32 with dynamic loss scaling.

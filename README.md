@@ -189,6 +189,38 @@ Export with `scripts/export_gguf.py` (merge the adapter, convert, optionally qua
 each GGUF file agrees with the full-precision model. Scoring is identical in method: the prompt and
 option tokens come from the same tokenizer, and llama.cpp only runs the network.
 
+**Measured results** (1,400 benchmark questions; CPU times from a Kaggle CPU session):
+
+| Model | Format | Size | Same answer as full model | Accuracy (full → GGUF) | Kaggle CPU, per question |
+| --- | --- | --- | --- | --- | --- |
+| OS1 v1 (1.5B) | Q8_0 | 1.65 GB | 98.9% | 0.732 → 0.729 | 3.6 s |
+| OS1 v1 (1.5B) | Q4_K_M | 0.99 GB | 94.6% | 0.732 → 0.729 | 2.7 s |
+| OS1-3B | Q8_0 | 3.29 GB | 98.9% | 0.752 → 0.750 | 7.0 s |
+| OS1-3B | Q4_K_M | 1.93 GB | 94.9% | 0.752 → 0.735 | 5.0 s |
+
+On an 8 GB Windows laptop with no GPU (12-thread Intel CPU with AVX2), OS1 v1 Q8_0 answered the
+quickstart's two-question call in **4.1 s**. The same call took 102.6 s with the full-precision model
+on the same machine. The guardrail verdicts (block / allow / block) were the same.
+Use **Q8_0** for the guardrail: it keeps the calibrated act rules valid. Q4_K_M changes about 5% of answers.
+
+**Installing llama-cpp-python on Windows.** If the prebuilt wheel crashes with
+`OSError: [WinError -1073741795]` (an illegal-instruction error: the wheel uses CPU instructions your
+processor lacks), build from source. You need Build Tools for Visual Studio with "Desktop development
+with C++". Windows' 260-character path limit also breaks the unpack step, so either enable long paths once
+(as admin: `reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1 /f`)
+or use a short temp folder:
+
+```bat
+mkdir C:\t
+set TMP=C:\t
+set TEMP=C:\t
+set CMAKE_ARGS=-DGGML_NATIVE=ON
+pip install llama-cpp-python --no-binary llama-cpp-python --no-cache-dir
+python -c "from llama_cpp import llama_cpp; llama_cpp.llama_backend_init(); print('llama.cpp OK')"
+```
+
+The build takes about 7 minutes. `GGML_NATIVE=ON` targets your CPU exactly, so the result will not crash this way.
+
 ---
 
 ## Guarding agent tool calls

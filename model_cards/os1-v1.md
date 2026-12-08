@@ -118,6 +118,21 @@ and unlike OS1-3B it can be used commercially.
 
 Latency on an NVIDIA T4: about 50 ms per request (p50, BoolQ). On CPU it needs about 6 GB of RAM in full precision.
 
+### CPU / GGUF
+
+The merged model is also exported to GGUF for llama.cpp (`saxonx/os1-v1-gguf`, currently private). It is served with
+`python -m os1.server --backend gguf --model <file>.gguf --calibration calibration.json`.
+Results on the 1,400-question benchmark:
+
+| Format | Size | Same answer as full model | Accuracy (full → GGUF) | Kaggle CPU, per question |
+| --- | --- | --- | --- | --- |
+| Q8_0 | 1.65 GB | 98.9% | 0.732 → 0.729 | 3.6 s |
+| Q4_K_M | 0.99 GB | 94.6% | 0.732 → 0.729 | 2.7 s |
+
+Use Q8_0 with the calibration file; Q4_K_M changes about 5% of answers.
+On an 8 GB laptop with no GPU (Intel, 12 threads, AVX2), Q8_0 answered a two-question request in 4.1 s.
+The same request took 102.6 s in full precision. The guardrail verdicts were identical.
+
 ## Training
 
 - **Base:** Qwen2.5-1.5B-Instruct (fp32), LoRA r=16, α=32, dropout 0.05, all linear layers.
