@@ -92,6 +92,14 @@ def ordinal_mae(probs: list[list[float]], labels) -> float:
     return float(np.mean([abs(int(np.argmax(p)) - int(y)) for p, y in zip(probs, labels)]))
 
 
+def ordinal_bias(probs: list[list[float]], labels) -> float:
+    """Mean signed level error of the argmax level (predicted minus true). Negative = answers lower on
+    the scale than people do, e.g. the "one step milder" bias found in Phase 3b."""
+    if not len(probs):
+        return float("nan")
+    return float(np.mean([int(np.argmax(p)) - int(y) for p, y in zip(probs, labels)]))
+
+
 def aurc(conf, correct) -> float:
     """Area under the risk-coverage curve (lower is better).
 

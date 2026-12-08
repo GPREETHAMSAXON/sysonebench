@@ -72,6 +72,10 @@ def cmd_run(a: argparse.Namespace) -> None:
         kwargs["tokenizer"] = a.tokenizer
     if a.backend == "os1":
         kwargs.update(dtype=a.dtype, batch_size=a.batch_size, adapter=a.adapter)
+    if a.quantize:
+        if a.backend not in ("hf", "os1"):
+            raise SystemExit("--quantize works with the hf and os1 backends")
+        kwargs["quantize"] = a.quantize
     backend = make_backend(a.backend, **kwargs)
     total = 0
     for name in _names(a.datasets, a.data):
@@ -196,6 +200,7 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--batch-size", type=int, default=32, help="hf/guardrail: options scored per forward pass")
     r.add_argument("--tokenizer", default=None, help="guardrail: tokenizer repo (default Qwen/Qwen2.5-1.5B-Instruct); gguf: tokenizer folder (default: next to the .gguf)")
     r.add_argument("--adapter", default=None, help="os1: folder of a trained adapter, e.g. runs/os1-v0/adapter")
+    r.add_argument("--quantize", default=None, help="hf/os1: '4bit' to load the base in 4-bit NF4 (7B models on a T4)")
     r.add_argument("--out", required=True)
     r.set_defaults(fn=cmd_run)
 

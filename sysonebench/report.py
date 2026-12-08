@@ -37,6 +37,7 @@ def _metrics_for(preds: list[Prediction]) -> dict[str, float]:
     if qtype == "score":
         out["rps"] = M.rps(probs, labels)
         out["mae_levels"] = M.ordinal_mae(probs, labels)
+        out["bias_levels"] = M.ordinal_bias(probs, labels)
     return out
 
 
@@ -94,7 +95,8 @@ def summarize(paths: list[str | Path]) -> list[dict[str, Any]]:
 COLUMNS = [
     ("backend", "Backend", "{}"), ("model", "Model", "{}"), ("dataset", "Dataset", "{}"),
     ("n_items", "n", "{}"), ("acc", "Acc", "{:.3f}"), ("ece", "ECE", "{:.3f}"),
-    ("brier", "Brier", "{:.3f}"), ("aurc", "AURC", "{:.3f}"), ("flip_rate", "Flip", "{:.3%}"),
+    ("brier", "Brier", "{:.3f}"), ("aurc", "AURC", "{:.3f}"), ("mae_levels", "MAE lvl", "{:.2f}"),
+    ("bias_levels", "Bias lvl", "{:+.2f}"), ("flip_rate", "Flip", "{:.3%}"),
     ("p50_ms", "p50 ms", "{:.0f}"), ("p95_ms", "p95 ms", "{:.0f}"), ("errors", "Err", "{}"),
     ("approx", "Approx", "{}"),
 ]
@@ -116,6 +118,8 @@ def to_markdown(rows: list[dict[str, Any]]) -> str:
     notes = (
         "\nAcc and ECE are means over runs. ECE uses 15 bins on top-answer probability. "
         "Brier is binary for noul, multi-class (0-2) otherwise. AURC: lower is better. "
+        "MAE lvl / Bias lvl (score questions only): mean absolute and signed distance in levels between the "
+        "top answer and the label; a negative bias means answers sit lower on the scale than the label. "
         "Flip: share of decisions that changed between identical runs. "
         "Approx: predictions where the backend could only estimate part of the distribution.\n"
     )

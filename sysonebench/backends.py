@@ -476,8 +476,11 @@ class OS1Backend(HFLocalBackend):
             raise SystemExit("pip install 'sysonebench[train]' for the os1 backend") from e
         from pathlib import Path
 
-        # Merging folds the LoRA weights into the base: same speed as the plain baseline.
-        self.lm = PeftModel.from_pretrained(self.lm, adapter).merge_and_unload().eval()
+        # Merging folds the LoRA weights into the base: same speed as the plain baseline. A 4-bit base
+        # (QLoRA, Phase 5) is NOT merged: re-quantising merged weights would change the model the adapter
+        # was trained against, so the adapter runs alongside the 4-bit base exactly as in training.
+        peft_model = PeftModel.from_pretrained(self.lm, adapter)
+        self.lm = (peft_model if kwargs.get("quantize") else peft_model.merge_and_unload()).eval()
         p = Path(adapter)
         self.model = f"os1:{p.parent.name if p.name == 'adapter' else p.name}"
 

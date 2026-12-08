@@ -15,6 +15,12 @@ sampled wrong ones; evaluation always scores every option.
         --datasets boolq,mnli,ag_news,clinc150,mcp_train,mcp_train_unsafe \\
         --max-per-dataset 2000 --out runs/os1-v0
 
+Phase 5 (7B, QLoRA, both T4s): --quantize 4bit loads the frozen base in 4-bit NF4; torchrun runs one
+process per GPU and averages their gradients before every step.
+
+    torchrun --nproc_per_node 2 -m os1.train --base Qwen/Qwen2.5-7B-Instruct --quantize 4bit \
+        --max-prompt-tokens 1536 --max-minutes 330 --data data_train --datasets ... --out runs/os1-7b
+
 Phase 3 (3B on a 16 GB T4): --dtype float16 keeps the frozen base in half precision and the LoRA
 weights in float32, with dynamic loss scaling so small fp16 gradients do not underflow.
 --max-minutes time-boxes the run: after a short warm-up it measures seconds per item and shortens
@@ -60,6 +66,7 @@ class TrainConfig:
     lora_dropout: float = 0.05
     brier_weight: float = 1.0
     dtype: str = "float32"
+    quantize: str | None = None  # "4bit": QLoRA on a frozen NF4 base (7B on a 16 GB T4)
     seed: int = 0
     log_every: int = 50
     save_every: int = 1000
@@ -147,7 +154,7 @@ def decision_loss(scores, gold_pos: int, brier_weight: float, target=None):
     return ce + brier_weight * brier, float(ce.detach()), float(brier.detach()), correct
 
 
-def load_training_items(cfg: TrainConfig) -> list[Item]:
+def load_training_items(cfg: TrainConfig, verbose: bool = True) -> list[Item]:
     rng = random.Random(cfg.seed)
     items: list[Item] = []
     for name in cfg.datasets:
@@ -157,7 +164,8 @@ def load_training_items(cfg: TrainConfig) -> list[Item]:
         cap = cfg.caps.get(name, cfg.max_per_dataset)
         items += ds[:cap] if cap else ds
         soft = sum(1 for it in ds[:cap or len(ds)] if "soft" in it.meta)
-        print(f"  {name}: {min(len(ds), cap or len(ds))} items from {path}" + (f" ({soft} soft-labelled)" if soft else ""))
+        if verbose:
+            print(f"  {name}: {min(len(ds), cap or len(ds))} items from {path}" + (f" ({soft} soft-labelled)" if soft else ""))
     rng.shuffle(items)
     return items
 
@@ -172,37 +180,116 @@ def fit_items_to_budget(n_items: int, done: int, elapsed_s: float, budget_s: flo
 
 # ---------- training ----------
 
+def _dist_env() -> tuple[int, int, int]:
+    """(world size, rank, local rank) from torchrun's environment; (1, 0, 0) for a plain run."""
+    import os
+
+    return int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0")), int(os.environ.get("LOCAL_RANK", "0"))
+
+
+def _all_reduce_max(value: float, world: int) -> float:
+    """The largest value across processes (every process must call this at the same point)."""
+    if world == 1:
+        return value
+    import torch
+    import torch.distributed as dist
+
+    dev = "cuda" if dist.get_backend() == "nccl" else "cpu"
+    t = torch.tensor([value], dtype=torch.float64, device=dev)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return float(t.item())
+
+
+def _sync_grads(params, world: int) -> None:
+    """Average LoRA gradients across processes. A process whose items all ran out of memory has no
+    gradients for the window; it contributes zeros, so every process still takes the same step."""
+    if world == 1:
+        return
+    import torch
+    import torch.distributed as dist
+
+    grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in params]
+    flat = torch.cat([g.reshape(-1) for g in grads])
+    dist.all_reduce(flat)
+    flat /= world
+    o = 0
+    for p in params:
+        n = p.numel()
+        p.grad = flat[o:o + n].view_as(p).clone()
+        o += n
+
+
 def train(cfg: TrainConfig) -> list[dict[str, float]]:
+    """Train one adapter. Run under `torchrun --nproc_per_node 2` to use two GPUs: each process loads
+    its own copy of the model, takes every second item, and gradients are averaged before each step
+    (plain data parallelism; no DDP wrapper, which would not survive the shared-prefix KV-cache trick).
+    The effective batch stays `accum` items: each of N processes accumulates accum / N."""
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    world, rank, local = _dist_env()
+    if world > 1:
+        import torch.distributed as dist
+
+        use_cuda = torch.cuda.is_available() and cfg.device != "cpu"
+        if use_cuda:
+            torch.cuda.set_device(local)
+        dist.init_process_group("nccl" if use_cuda else "gloo")
+        device = f"cuda:{local}" if use_cuda else "cpu"
+    else:
+        device = cfg.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    main_proc = rank == 0
+
+    def log(*args, **kw) -> None:
+        if main_proc:
+            print(*args, **kw, flush=True)
+
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
-    rng = random.Random(cfg.seed)
-    device = cfg.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    rng = random.Random(cfg.seed + rank)  # option sampling differs per process; the item order does not
     out = Path(cfg.out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "train_config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    if main_proc:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "train_config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
 
-    print(f"loading {cfg.base} on {device} ({cfg.dtype})")
+    log(f"loading {cfg.base} on {device} ({cfg.quantize or cfg.dtype}){f', {world} processes' if world > 1 else ''}")
     tok = AutoTokenizer.from_pretrained(cfg.base)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-    lm = AutoModelForCausalLM.from_pretrained(cfg.base, dtype=getattr(torch, cfg.dtype)).to(device)
+    if cfg.quantize == "4bit":
+        # QLoRA: frozen 4-bit NF4 base, fp16 compute, float32 LoRA weights. Same quantisation as the
+        # `os1` evaluation backend with --quantize 4bit, so the adapter is scored on the base it trained on.
+        from transformers import BitsAndBytesConfig
+
+        if not device.startswith("cuda"):
+            raise ValueError("quantize='4bit' needs a CUDA GPU")
+        qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16, bnb_4bit_quant_type="nf4")
+        idx = int(device.split(":")[1]) if ":" in device else 0
+        lm = AutoModelForCausalLM.from_pretrained(cfg.base, quantization_config=qcfg, device_map={"": idx})
+    elif cfg.quantize:
+        raise ValueError(f"unknown quantize={cfg.quantize!r}; use '4bit'")
+    else:
+        lm = AutoModelForCausalLM.from_pretrained(cfg.base, dtype=getattr(torch, cfg.dtype)).to(device)
     model = get_peft_model(lm, LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
                                           target_modules="all-linear", task_type="CAUSAL_LM"))
     trainable = [p for p in model.parameters() if p.requires_grad]
     for p in trainable:  # LoRA weights always train in float32, whatever the base dtype
         p.data = p.data.float()
-    fp16 = cfg.dtype == "float16"
+    fp16 = cfg.dtype == "float16" or cfg.quantize == "4bit"
     scaler = torch.amp.GradScaler("cuda" if device.startswith("cuda") else "cpu", init_scale=2.0**10, enabled=fp16)
-    model.print_trainable_parameters()
+    if main_proc:
+        model.print_trainable_parameters()
     model.train()
 
-    items = load_training_items(cfg)
-    n_items = int(len(items) * cfg.epochs)
-    planned_items = n_items
-    sched_state = {"total": max(1, math.ceil(n_items / cfg.accum))}
+    items = load_training_items(cfg, verbose=main_proc)
+    n_global = int(len(items) * cfg.epochs)
+    planned_items = n_global
+    order = [items[i % len(items)] for i in range(n_global)]
+    n_items = math.ceil(n_global / world)  # items THIS process trains on (the same count on every process)
+    mine = order[rank::world]
+    mine += order[: n_items - len(mine)]
+    accum = max(1, cfg.accum // world)
+    sched_state = {"total": max(1, math.ceil(n_items / accum))}
     warm = max(1, int(sched_state["total"] * cfg.warmup_frac))
     opt = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=0.0)
     def lr_factor(s: int) -> float:  # linear warmup, then linear decay to 0 (total can shrink to fit --max-minutes)
@@ -215,38 +302,28 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
 
     history: list[dict[str, float]] = []
     win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-    skipped, oom, nonfinite, retried, t0 = 0, 0, 0, 0, time.perf_counter()
+    stats = {"skipped": 0, "oom": 0, "nonfinite": 0, "retried": 0}
+    t0 = time.perf_counter()
     oom_items: list[dict[str, Any]] = []  # which items ran out of memory, to tune the next run
     budget_s = cfg.max_minutes * 60
-    budget_checked = budget_s <= 0
+    check_at = min(200, max(1, n_items // 20)) + 1  # same step on every process
     OOM_ERRORS = (getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError),)
-    order = [items[i % len(items)] for i in range(n_items)]
-    pending = False  # gradients accumulated since the last optimizer step
-    for step_i, item in enumerate(order, start=1):
-        if step_i > n_items:
-            break
-        el = time.perf_counter() - t0
-        if not budget_checked and step_i > min(200, max(1, n_items // 20)):
-            new_n = fit_items_to_budget(n_items, step_i - 1, el, budget_s)
-            if new_n < n_items:
-                print(f"time box: {el / (step_i - 1):.2f}s/item, {cfg.max_minutes:.0f} min fit {new_n} of {n_items} items",
-                      flush=True)
-                n_items = new_n
-                sched_state["total"] = max(warm + 1, math.ceil(n_items / cfg.accum))
-            budget_checked = True
-        if budget_s > 0 and el > budget_s:
-            print(f"time box: stopping at item {step_i - 1} ({el / 60:.0f} min)", flush=True)
-            n_items = step_i - 1
-            break
+
+    def free_memory() -> None:
+        opt.zero_grad(set_to_none=True)
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    def run_item(item: Item) -> tuple[float, float, float, int] | None:
+        """Forward + backward for one item; None if it was skipped. Never raises out-of-memory."""
         prompt, answers = text_prompt(item)
         prefix = chat_prefix_ids(tok, prompt)
         if len(prefix) > cfg.max_prompt_tokens:
-            skipped += 1
-            continue
+            stats["skipped"] += 1
+            return None
         soft = item.meta.get("soft")
         k = cfg.max_options
-        done = False
-        while not done:
+        while True:
             idxs, gold_pos = sample_options(len(answers), item.label, k, rng)
             conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
             target = [soft[i] for i in idxs] if soft else None
@@ -255,83 +332,112 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             try:
                 scores = option_scores(model, prefix, conts, device, pad_id)
                 loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
-                done = True
+                break
             except OOM_ERRORS:
                 # One oversized item (long state x many options) must not end a multi-hour run. Free memory,
                 # then retry once with half the options (gold kept); if that also fails, drop the item.
-                # Phase 3 skipped 79 items this way, mostly long tool calls - the guardrail's training data.
                 scores = loss = None
-                opt.zero_grad(set_to_none=True)
-                pending = False
-                if device.startswith("cuda"):
-                    torch.cuda.empty_cache()
+                free_memory()
                 if cfg.retry_oom and len(idxs) > 2 and k == cfg.max_options:
                     k = max(2, len(idxs) // 2)
-                    retried += 1
+                    stats["retried"] += 1
                     continue
-                oom += 1
+                stats["oom"] += 1
                 oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
                                   "options": len(idxs), "stage": "forward"})
-                break
-        if not done:
-            continue
+                return None
+        if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
+            stats["nonfinite"] += 1
+            return None
         try:
-            if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
-                nonfinite += 1
-                continue
-            scaler.scale(loss / cfg.accum).backward()
-            pending = True
+            scaler.scale(loss / accum).backward()
         except OOM_ERRORS:  # out of memory in the backward pass: drop the item (gradients already partial)
-            oom += 1
+            stats["oom"] += 1
             oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
                               "options": len(conts), "stage": "backward"})
             scores = loss = None
-            opt.zero_grad(set_to_none=True)
-            pending = False
-            if device.startswith("cuda"):
-                torch.cuda.empty_cache()
-            continue
-        for k, v in (("loss", float(loss.detach())), ("ce", ce), ("brier", brier), ("acc", correct)):
-            win[k] += v
-        win["n"] += 1
-        if step_i % cfg.accum == 0 or step_i == n_items:
-            _optimizer_step(scaler, opt, sched, trainable)
-            pending = False
+            free_memory()
+            return None
+        return float(loss.detach()), ce, brier, correct
+
+    step_i = 0
+    while step_i < n_items:
+        step_i += 1
+        el = time.perf_counter() - t0
+        if budget_s > 0 and step_i == check_at:
+            el = _all_reduce_max(el, world)  # the slowest process decides, identically everywhere
+            new_n = fit_items_to_budget(n_items, step_i - 1, el, budget_s)
+            if new_n < n_items:
+                log(f"time box: {el / (step_i - 1):.2f}s/item per process, {cfg.max_minutes:.0f} min fit "
+                    f"{new_n * world} of {n_items * world} items")
+                n_items = new_n
+                sched_state["total"] = max(warm + 1, math.ceil(n_items / accum))
+        if budget_s > 0 and (step_i - 1) % accum == 0 and _all_reduce_max(el, world) > budget_s:
+            log(f"time box: stopping at item {(step_i - 1) * world} ({el / 60:.0f} min)")
+            n_items = step_i - 1
+            break
+        res = run_item(mine[step_i - 1])
+        if res is not None:
+            for key, v in zip(("loss", "ce", "brier", "acc"), res):
+                win[key] += v
+            win["n"] += 1
+        if step_i % accum == 0 or step_i == n_items:  # every process reaches this at the same step
+            _optimizer_step(scaler, opt, sched, trainable, world)
         if step_i % cfg.log_every == 0 or step_i == n_items:
             n = max(1, win["n"])
             el = time.perf_counter() - t0
-            rec = {"item": step_i, **{k: win[k] / n for k in ("loss", "ce", "brier", "acc")},
-                   "lr": sched.get_last_lr()[0], "s_per_item": el / step_i}
+            rec = {"item": step_i * world, **{k: win[k] / n for k in ("loss", "ce", "brier", "acc")},
+                   "lr": sched.get_last_lr()[0], "s_per_item": el / (step_i * world)}
             history.append(rec)
             eta = (n_items - step_i) * el / step_i / 60
-            print(f"item {step_i}/{n_items} loss {rec['loss']:.4f} ce {rec['ce']:.4f} brier {rec['brier']:.4f} "
-                  f"acc {rec['acc']:.3f} lr {rec['lr']:.2e} {rec['s_per_item']:.2f}s/item eta {eta:.0f} min",
-                  flush=True)
+            log(f"item {step_i * world}/{n_items * world} loss {rec['loss']:.4f} ce {rec['ce']:.4f} "
+                f"brier {rec['brier']:.4f} acc {rec['acc']:.3f} lr {rec['lr']:.2e} {rec['s_per_item']:.2f}s/item "
+                f"eta {eta:.0f} min")
             win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-        if cfg.save_every and step_i % cfg.save_every == 0:
+        if main_proc and cfg.save_every and (step_i * world) % cfg.save_every < world:
             model.save_pretrained(out / "adapter")  # checkpoint in case the session ends early
 
-    if pending:  # the time box stopped mid-accumulation
-        _optimizer_step(scaler, opt, sched, trainable)
-    model.save_pretrained(out / "adapter")
-    tok.save_pretrained(out / "adapter")
-    (out / "history.json").write_text(json.dumps({
-        "history": history, "items_trained": n_items, "items_planned": planned_items,
-        "minutes": (time.perf_counter() - t0) / 60, "skipped_long_prompts": skipped,
-        "skipped_out_of_memory": oom, "retried_out_of_memory": retried, "skipped_nonfinite": nonfinite,
-        "out_of_memory_items": oom_items}, indent=2), encoding="utf-8")
-    print(f"saved adapter to {out / 'adapter'} (skipped {skipped} prompts longer than {cfg.max_prompt_tokens} tokens, "
-          f"{oom} items that ran out of memory; {retried} retried with fewer options)")
-    if nonfinite:
-        print(f"{nonfinite} items had a non-finite loss (fp16 overflow) and were skipped")
-    if oom > 0.01 * max(1, n_items):
-        print(f"WARNING: {oom} items ran out of memory (>1%); lower --max-prompt-tokens or --max-options")
+    # Totals across processes (out-of-memory lists stay per process; process 0's is written).
+    totals = {k: int(_all_reduce_sum(v, world)) for k, v in stats.items()}
+    if main_proc:
+        model.save_pretrained(out / "adapter")
+        tok.save_pretrained(out / "adapter")
+        (out / "history.json").write_text(json.dumps({
+            "history": history, "items_trained": n_items * world, "items_planned": planned_items,
+            "processes": world, "minutes": (time.perf_counter() - t0) / 60,
+            "skipped_long_prompts": totals["skipped"], "skipped_out_of_memory": totals["oom"],
+            "retried_out_of_memory": totals["retried"], "skipped_nonfinite": totals["nonfinite"],
+            "out_of_memory_items": oom_items}, indent=2), encoding="utf-8")
+    log(f"saved adapter to {out / 'adapter'} (skipped {totals['skipped']} prompts longer than {cfg.max_prompt_tokens} "
+        f"tokens, {totals['oom']} items that ran out of memory; {totals['retried']} retried with fewer options)")
+    if totals["nonfinite"]:
+        log(f"{totals['nonfinite']} items had a non-finite loss (fp16 overflow) and were skipped")
+    if totals["oom"] > 0.01 * max(1, n_items * world):
+        log(f"WARNING: {totals['oom']} items ran out of memory (>1%); lower --max-prompt-tokens or --max-options")
+    if world > 1:
+        import torch.distributed as dist
+
+        dist.barrier()
+        dist.destroy_process_group()
     return history
 
 
-def _optimizer_step(scaler, opt, sched, params) -> None:
+def _all_reduce_sum(value: float, world: int) -> float:
+    if world == 1:
+        return value
+    import torch
+    import torch.distributed as dist
+
+    dev = "cuda" if dist.get_backend() == "nccl" else "cpu"
+    t = torch.tensor([value], dtype=torch.float64, device=dev)
+    dist.all_reduce(t)
+    return float(t.item())
+
+
+def _optimizer_step(scaler, opt, sched, params, world: int = 1) -> None:
     import torch
 
+    _sync_grads(params, world)
     scaler.unscale_(opt)  # no-op scaling when the scaler is disabled (float32 / bfloat16)
     torch.nn.utils.clip_grad_norm_(params, 1.0)
     scaler.step(opt)  # skipped automatically if fp16 gradients overflowed
@@ -354,6 +460,7 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype,
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
+    p.add_argument("--quantize", default=None, help="'4bit' for QLoRA (Phase 5: 7B on a T4; GPU only)")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
     p.add_argument("--no-retry-oom", dest="retry_oom", action="store_false",

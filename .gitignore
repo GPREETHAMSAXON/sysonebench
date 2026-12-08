@@ -10,3 +10,6 @@ data_clean/
 runs/
 *.pdf
 release/
+mcp_v2/
+checks/
+data_checks/

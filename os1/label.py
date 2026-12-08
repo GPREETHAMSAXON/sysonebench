@@ -21,6 +21,17 @@ answer it). Gold labels are KEPT; the teacher only decides which negatives are t
 
     python -m os1.label filter --model Qwen/Qwen2.5-7B-Instruct --quantize 4bit \\
         --inp data_raw/msmarco_hard.jsonl --out data/msmarco_hard.jsonl --max-yes 0.3 --balance
+
+Phase 5 softens per question type. One pooled T (5.83) flattened graded-scale targets until the top
+answer carried only 0.44-0.65 of the weight, and OS1 learned to answer "one step milder". Now
+`temperature` also fits one T per question type that has gold items (yes/no, choice). Score (graded)
+questions have no gold training items, so they take the choice T and are then sharpened: the target
+mixes the softened distribution with the teacher's top answer (`--score-mix`, default 0.5).
+`retemper` applies this to soft labels that were already stored at the pooled T, without running the
+teacher again (the raw teacher distribution is recovered as soft ** T_old):
+
+    python -m os1.label retemper --temperature-file runs/teacher_T_types.json \
+        --inp data_train/tasks_train.jsonl --out data_train/tasks_train.jsonl
 """
 
 from __future__ import annotations
@@ -60,6 +71,72 @@ def fit_pooled_temperature(probs: list[list[float]], labels: list[int]) -> float
     return float(T_GRID[int(np.argmin(losses))])
 
 
+def fit_temperatures_by_type(probs: list[list[float]], labels: list[int], qtypes: list[str],
+                             min_items: int = 50) -> dict[str, float]:
+    """One temperature per question type with at least `min_items` gold items."""
+    out: dict[str, float] = {}
+    for qt in sorted(set(qtypes)):
+        idx = [i for i, q in enumerate(qtypes) if q == qt]
+        if len(idx) >= min_items:
+            out[qt] = fit_pooled_temperature([probs[i] for i in idx], [labels[i] for i in idx])
+    return out
+
+
+def resolve_temperature(qtype: str, temps: dict[str, Any]) -> float:
+    """T for one question type: its own fitted T, else (score) the choice T, else the pooled T."""
+    by_type = temps.get("by_type") or {}
+    if qtype in by_type:
+        return float(by_type[qtype])
+    if qtype == "score" and "choice" in by_type:
+        return float(by_type["choice"])
+    return float(temps["temperature"])
+
+
+def soften(raw: list[float] | np.ndarray, qtype: str, temps: dict[str, Any], score_mix: float = 0.5) -> list[float]:
+    """Teacher distribution -> training target for one question (temperature, then score sharpening)."""
+    T = resolve_temperature(qtype, temps)
+    p = apply_temperature(np.asarray([raw], dtype=float), T)[0]
+    if qtype == "score" and score_mix > 0:
+        top = np.zeros_like(p)
+        top[int(np.argmax(raw))] = 1.0
+        p = (1.0 - score_mix) * p + score_mix * top
+    return (p / p.sum()).tolist()
+
+
+def unsoften(soft: list[float], T_old: float) -> np.ndarray:
+    """Invert a stored softmax(log p / T_old): p is proportional to soft ** T_old."""
+    lp = np.log(np.clip(np.asarray(soft, dtype=float), 1e-300, 1.0)) * T_old
+    lp -= lp.max()
+    p = np.exp(lp)
+    return p / p.sum()
+
+
+def retemper_items(items: list[Item], temps: dict[str, Any], score_mix: float = 0.5) -> tuple[list[Item], dict]:
+    """Re-soften stored teacher labels (meta soft + teacher_T) with per-type temperatures."""
+    out, stats = [], {"retempered": 0, "unchanged": 0, "top_weight_before": {}, "top_weight_after": {}}
+    before: dict[str, list[float]] = {}
+    after: dict[str, list[float]] = {}
+    for it in items:
+        soft = it.meta.get("soft")
+        if not soft or "teacher_T" not in it.meta:
+            out.append(it)
+            stats["unchanged"] += 1
+            continue
+        qt = it.question.type
+        raw = unsoften(soft, float(it.meta["teacher_T"]))
+        new = soften(raw, qt, temps, score_mix)
+        meta = dict(it.meta)
+        meta.update(soft=new, teacher_T=resolve_temperature(qt, temps), soft_from_T=float(it.meta["teacher_T"]),
+                    score_mix=score_mix if qt == "score" else 0.0)
+        out.append(Item(it.id, it.dataset, it.state, it.question, int(np.argmax(new)), it.domain, meta))
+        before.setdefault(qt, []).append(max(soft))
+        after.setdefault(qt, []).append(max(new))
+        stats["retempered"] += 1
+    stats["top_weight_before"] = {k: round(float(np.mean(v)), 3) for k, v in before.items()}
+    stats["top_weight_after"] = {k: round(float(np.mean(v)), 3) for k, v in after.items()}
+    return out, stats
+
+
 def group_by_state(items: list[Item]) -> "OrderedDict[str, list[Item]]":
     groups: "OrderedDict[str, list[Item]]" = OrderedDict()
     for it in items:
@@ -67,17 +144,22 @@ def group_by_state(items: list[Item]) -> "OrderedDict[str, list[Item]]":
     return groups
 
 
-def label_items(engine: DecisionEngine, items: list[Item], temperature: float = 1.0,
-                progress: bool = True) -> list[Item]:
+def label_items(engine: DecisionEngine, items: list[Item], temperature: float | dict[str, Any] = 1.0,
+                progress: bool = True, score_mix: float = 0.0) -> list[Item]:
     """Teacher-label items in place; every question about one state goes through the engine together."""
     groups = group_by_state(items)
     t0, out = time.perf_counter(), []
     for gi, group in enumerate(groups.values(), start=1):
         res = engine.answer(group[0].state, {it.id: it.question for it in group})
         for it in group:
-            p = apply_temperature(np.asarray([res.probs[it.id]]), temperature)[0].tolist()
+            if isinstance(temperature, dict):  # per-type temperatures (Phase 5)
+                T = resolve_temperature(it.question.type, temperature)
+                p = soften(res.probs[it.id], it.question.type, temperature, score_mix)
+            else:
+                T = temperature
+                p = apply_temperature(np.asarray([res.probs[it.id]]), temperature)[0].tolist()
             meta = {k: v for k, v in it.meta.items() if k != "unlabeled"}
-            meta.update(soft=p, teacher=engine.model_name, teacher_T=temperature)
+            meta.update(soft=p, teacher=engine.model_name, teacher_T=T)
             out.append(Item(it.id, it.dataset, it.state, it.question, int(np.argmax(p)), it.domain, meta))
         if progress and (gi % 25 == 0 or gi == len(groups)):
             el = time.perf_counter() - t0
@@ -152,19 +234,34 @@ def cmd_temperature(a: argparse.Namespace) -> None:
             print(f"\rteacher on gold items: {i}/{len(items)}", end="", file=sys.stderr, flush=True)
     print(file=sys.stderr)
     T = fit_pooled_temperature(probs, labels)
+    qtypes = [it.question.type for it in items]
+    by_type = fit_temperatures_by_type(probs, labels, qtypes) if a.per_type else {}
     acc = float(np.mean([int(np.argmax(p) == y) for p, y in zip(probs, labels)]))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out).write_text(json.dumps({"teacher": eng.model_name, "temperature": T, "n": len(items),
-                                       "accuracy": acc, "datasets": a.datasets}, indent=2), encoding="utf-8")
-    print(f"teacher {eng.model_name}: accuracy {acc:.3f} on {len(items)} gold items, temperature T = {T:.2f} -> {a.out}")
+    rec = {"teacher": eng.model_name, "temperature": T, "n": len(items), "accuracy": acc, "datasets": a.datasets}
+    if by_type:
+        rec["by_type"] = by_type
+        rec["n_by_type"] = {q: qtypes.count(q) for q in by_type}
+    Path(a.out).write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    extra = "".join(f", {q} T = {t:.2f}" for q, t in by_type.items())
+    print(f"teacher {eng.model_name}: accuracy {acc:.3f} on {len(items)} gold items, pooled T = {T:.2f}{extra} -> {a.out}")
+
+
+def _temps(a: argparse.Namespace) -> float | dict[str, Any]:
+    """The temperature file's per-type temperatures if it has them, else its pooled T (or --temperature)."""
+    if not a.temperature_file:
+        return a.temperature
+    rec = json.loads(Path(a.temperature_file).read_text())
+    return rec if rec.get("by_type") else rec["temperature"]
 
 
 def cmd_label(a: argparse.Namespace) -> None:
-    T = json.loads(Path(a.temperature_file).read_text())["temperature"] if a.temperature_file else a.temperature
+    T = _temps(a)
     items = shard(load_items(a.inp), a.shard)
     eng = _engine(a)
-    print(f"labelling {len(items)} questions with {eng.model_name} at T = {T:.2f}", file=sys.stderr)
-    out = label_items(eng, items, T)
+    shown = ", ".join(f"{q} {t:.2f}" for q, t in T["by_type"].items()) if isinstance(T, dict) else f"{T:.2f}"
+    print(f"labelling {len(items)} questions with {eng.model_name} at T = {shown}", file=sys.stderr)
+    out = label_items(eng, items, T, score_mix=a.score_mix)
     n = write_jsonl(a.out, (it.to_dict() for it in out))
     print(f"wrote {n} labelled questions to {a.out}")
 
@@ -173,19 +270,39 @@ def cmd_filter(a: argparse.Namespace) -> None:
     items = shard(load_items(a.inp), a.shard)
     if any(it.question.type != "noul" for it in items):
         raise SystemExit("filter is for yes/no (noul) datasets")
-    T = json.loads(Path(a.temperature_file).read_text())["temperature"] if a.temperature_file else a.temperature
+    T = _temps(a)
     for it in items:
         it.meta["gold"] = it.label
     eng = _engine(a)
-    print(f"teacher-checking {len(items)} gold items with {eng.model_name} (T = {T:.2f})", file=sys.stderr)
+    shown = f"{resolve_temperature('noul', T):.2f}" if isinstance(T, dict) else f"{T:.2f}"
+    print(f"teacher-checking {len(items)} gold items with {eng.model_name} (T = {shown})", file=sys.stderr)
     out, stats = filter_negatives(label_items(eng, items, T), a.max_yes, a.balance)
     n = write_jsonl(a.out, (it.to_dict() for it in out))
     print(f"{stats} -> wrote {n} items to {a.out}")
 
 
+def cmd_retemper(a: argparse.Namespace) -> None:
+    temps = json.loads(Path(a.temperature_file).read_text())
+    if not temps.get("by_type"):
+        raise SystemExit(f"{a.temperature_file} has no per-type temperatures - run `temperature --per-type` first")
+    out, stats = retemper_items(load_items(a.inp), temps, a.score_mix)
+    n = write_jsonl(a.out, (it.to_dict() for it in out))
+    print(f"retempered {stats['retempered']} questions ({stats['unchanged']} without stored soft labels kept as they "
+          f"were) -> {n} written to {a.out}")
+    print(f"mean weight on the top answer, before -> after: "
+          + ", ".join(f"{q} {stats['top_weight_before'][q]:.2f} -> {stats['top_weight_after'][q]:.2f}"
+                      for q in sorted(stats["top_weight_after"])))
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="os1.label", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(required=True)
+    r = sub.add_parser("retemper", help="re-soften stored teacher labels with per-type temperatures (no GPU)")
+    r.add_argument("--inp", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--temperature-file", required=True)
+    r.add_argument("--score-mix", type=float, default=0.5, help="weight of the teacher's top answer in score targets")
+    r.set_defaults(fn=cmd_retemper)
     for name, fn in (("temperature", cmd_temperature), ("label", cmd_label), ("filter", cmd_filter)):
         s = sub.add_parser(name)
         s.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")
@@ -198,12 +315,15 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--datasets", default="boolq,mnli,ag_news,mcp_train")
             s.add_argument("--n", type=int, default=200, help="gold items per dataset")
             s.add_argument("--out", default="runs/teacher_T.json")
+            s.add_argument("--per-type", action="store_true", help="also fit one T per question type (Phase 5)")
         else:
             s.add_argument("--inp", required=True)
             s.add_argument("--out", required=True)
             s.add_argument("--temperature-file", default=None)
             s.add_argument("--temperature", type=float, default=1.0)
             s.add_argument("--shard", default=None, help="i/n, e.g. 0/2 on GPU 0 and 1/2 on GPU 1")
+            s.add_argument("--score-mix", type=float, default=0.0,
+                           help="label: with per-type temperatures, weight of the top answer in score targets")
         if name == "filter":
             s.add_argument("--max-yes", type=float, default=0.3, help="keep a gold 'no' only if teacher P(yes) is below this")
             s.add_argument("--balance", action="store_true", help="downsample to equal yes/no counts")
