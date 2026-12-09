@@ -81,3 +81,22 @@ def test_build_writes_datasets_and_agreement(tmp_path, capsys):
 def test_weighted_kappa_bounds():
     assert cs._weighted_kappa([0, 1, 2, 3], [0, 1, 2, 3], 4) == 1.0
     assert cs._weighted_kappa([0, 3, 0, 3], [3, 0, 3, 0], 4) < 0
+
+
+def test_anchor_adds_rubric_and_keeps_labels(tmp_path):
+    from os1.tasks import FAMILIES
+
+    fam = {f.id: f for f in FAMILIES}["t_formality"]
+    it = Item("check_formality-r-001", "check_formality", "Herewith the parties agree.", fam.question(), 4, "text",
+              {"family": "t_formality"})
+    other = Item("x", "boolq", "t", Question("noul", "q?"), 1)
+    a = cs.anchor_item(it, "_rubric")
+    assert a.dataset == "check_formality_rubric" and a.label == 4 and list(a.question.options) == list(fam.options)
+    assert a.question.instructions.startswith(fam.instructions) and "very formal: legal" in a.question.instructions
+    assert cs.anchor_item(other) is other
+    # found by instructions when meta has no family
+    assert cs.family_of(Item("y", "tasks", "t", fam.question(), 0)) == "t_formality"
+    write_jsonl(tmp_path / "check_formality.jsonl", [it.to_dict()])
+    cs.main(["anchor", "--data", str(tmp_path), "--out", str(tmp_path)])
+    got = load_items(tmp_path / "check_formality_rubric.jsonl")
+    assert got[0].meta["rubric"] and got[0].id.endswith("_rubric")

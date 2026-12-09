@@ -261,7 +261,15 @@ def cmd_label(a: argparse.Namespace) -> None:
     eng = _engine(a)
     shown = ", ".join(f"{q} {t:.2f}" for q, t in T["by_type"].items()) if isinstance(T, dict) else f"{T:.2f}"
     print(f"labelling {len(items)} questions with {eng.model_name} at T = {shown}", file=sys.stderr)
-    out = label_items(eng, items, T, score_mix=a.score_mix)
+    if a.rubric:  # label with the annotators' level definitions in the prompt, keep the plain question
+        from os1.checkset import anchor_item
+
+        plain = {it.id: it.question for it in items}
+        out = label_items(eng, [anchor_item(it) for it in items], T, score_mix=a.score_mix)
+        out = [Item(it.id, it.dataset, it.state, plain[it.id], it.label, it.domain, {**it.meta, "teacher_rubric": True})
+               for it in out]
+    else:
+        out = label_items(eng, items, T, score_mix=a.score_mix)
     n = write_jsonl(a.out, (it.to_dict() for it in out))
     print(f"wrote {n} labelled questions to {a.out}")
 
@@ -322,6 +330,9 @@ def main(argv: list[str] | None = None) -> None:
             s.add_argument("--temperature-file", default=None)
             s.add_argument("--temperature", type=float, default=1.0)
             s.add_argument("--shard", default=None, help="i/n, e.g. 0/2 on GPU 0 and 1/2 on GPU 1")
+            s.add_argument("--rubric", action="store_true",
+                           help="label: put the check-set level definitions in the teacher's prompt (the student "
+                                "is still trained on the plain question)")
             s.add_argument("--score-mix", type=float, default=0.0,
                            help="label: with per-type temperatures, weight of the top answer in score targets")
         if name == "filter":
