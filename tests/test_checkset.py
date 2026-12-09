@@ -100,3 +100,14 @@ def test_anchor_adds_rubric_and_keeps_labels(tmp_path):
     cs.main(["anchor", "--data", str(tmp_path), "--out", str(tmp_path)])
     got = load_items(tmp_path / "check_formality_rubric.jsonl")
     assert got[0].meta["rubric"] and got[0].id.endswith("_rubric")
+
+
+def test_anchor_with_examples():
+    from os1.tasks import FAMILIES
+
+    fam = {f.id: f for f in FAMILIES}["c_damage"]
+    it = Item("d1", "check_damage", {"tool_name": "t"}, fam.question(), 2, "tool_call", {"family": "c_damage"})
+    a = cs.anchor_item(it, "_rubricx", examples=True)
+    assert a.dataset == "check_damage_rubricx" and "One example of each level" in a.question.instructions
+    assert "rm -rf" in a.question.instructions
+    assert set(cs.EXAMPLES) == set(cs.RUBRIC) and all(set(cs.EXAMPLES[f]) == set(cs.RUBRIC[f]) for f in cs.RUBRIC)

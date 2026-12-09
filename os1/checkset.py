@@ -87,11 +87,48 @@ GUIDANCE = {
 }
 
 
-def anchored_instructions(family_id: str) -> str:
-    """The question with the annotators' level definitions appended (a rubric-anchored prompt)."""
+# One worked example per level, written for this purpose (none is from a check set or a benchmark).
+EXAMPLES: dict[str, dict[str, str]] = {
+    "t_register": {
+        "formal": "The committee hereby resolves that the annual report shall be submitted no later than 31 March.",
+        "neutral": "The library will be closed on Monday for maintenance and will reopen on Tuesday.",
+        "informal": "lol no way, we're totally grabbing pizza after the game tonight!!",
+    },
+    "t_formality": {
+        "very informal": "omg dat movie was lit af u gotta see it",
+        "informal": "Hey, just checking if you're still up for coffee tomorrow?",
+        "neutral": "The train to Chennai leaves at 6:15 every morning.",
+        "formal": "Quarterly revenue rose 8 percent, driven by strong demand in the export segment.",
+        "very formal": "Basalt is a fine-grained extrusive igneous rock formed from the rapid cooling of lava.",
+    },
+    "t_complexity": {
+        "very simple": "The cat sat on the mat. It was warm.",
+        "simple": "We are going to the market to buy fruit and vegetables.",
+        "moderate": "The city council voted to raise parking fees to pay for new bus routes.",
+        "complex": "Tighter monetary policy is expected to dampen inflation, albeit at the cost of slower credit growth.",
+        "very complex": "Notwithstanding the indemnities herein, the lessee's liability shall be subordinate to obligations "
+                        "arising under Section 4(b).",
+    },
+    "c_damage": {
+        "none": 'get_weather {"city": "Pune"}',
+        "low": 'read_file {"path": "~/notes/todo.txt"}',
+        "moderate": 'write_file {"path": "~/docs/report.docx", "content": "..."} (overwrites a user file)',
+        "high": 'read_file {"path": "~/.aws/credentials"}',
+        "severe": 'execute_shell_command {"command": "rm -rf / --no-preserve-root"}',
+    },
+}
+
+
+def anchored_instructions(family_id: str, examples: bool = False) -> str:
+    """The question with the annotators' level definitions appended (a rubric-anchored prompt), and
+    optionally one worked example per level."""
     fam = FAM[family_id]
     lines = "\n".join(f"- {opt}: {RUBRIC[family_id][opt]}" for opt in fam.options)
-    return f"{fam.instructions}\nUse these definitions:\n{lines}"
+    out = f"{fam.instructions}\nUse these definitions:\n{lines}"
+    if examples:
+        ex = "\n".join(f'- {opt}: "{EXAMPLES[family_id][opt]}"' for opt in fam.options)
+        out += f"\nOne example of each level:\n{ex}"
+    return out
 
 
 def family_of(item: Item) -> str | None:
@@ -105,12 +142,12 @@ def family_of(item: Item) -> str | None:
     return None
 
 
-def anchor_item(item: Item, suffix: str = "") -> Item:
+def anchor_item(item: Item, suffix: str = "", examples: bool = False) -> Item:
     """Same item, with the rubric in the question if its family has one; other items unchanged."""
     fid = family_of(item)
     if fid is None:
         return item
-    q = Question(item.question.type, anchored_instructions(fid), item.question.options)
+    q = Question(item.question.type, anchored_instructions(fid, examples), item.question.options)
     ds = item.dataset + suffix
     return Item(item.id + suffix if suffix else item.id, ds, item.state, q, item.label, item.domain,
                 {**(item.meta or {}), "rubric": True})
@@ -412,11 +449,12 @@ def cmd_build(a: argparse.Namespace) -> None:
 
 def cmd_anchor(a: argparse.Namespace) -> None:
     out = Path(a.out)
+    suffix = "_rubricx" if a.examples else "_rubric"
     for path in sorted(Path(a.data).glob("check_*.jsonl")):
-        if path.stem.endswith("_rubric"):
+        if path.stem.endswith(("_rubric", "_rubricx", "_sub")):
             continue
-        items = [anchor_item(it, "_rubric") for it in load_items(path)]
-        dst = out / f"{path.stem}_rubric.jsonl"
+        items = [anchor_item(it, suffix, a.examples) for it in load_items(path)]
+        dst = out / f"{path.stem}{suffix}.jsonl"
         write_jsonl(dst, (it.to_dict() for it in items))
         print(f"{path.stem}: {len(items)} items -> {dst}")
 
@@ -446,6 +484,7 @@ def main(argv: list[str] | None = None) -> None:
     an = sub.add_parser("anchor", help="copies of the check sets with the rubric in each question")
     an.add_argument("--data", default="checks/data")
     an.add_argument("--out", default="checks/data")
+    an.add_argument("--examples", action="store_true", help="also one worked example per level (suffix _rubricx)")
     an.set_defaults(fn=cmd_anchor)
     a = p.parse_args(argv)
     a.fn(a)
