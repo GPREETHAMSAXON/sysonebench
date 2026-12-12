@@ -224,48 +224,93 @@ def question_variants(q: Question, n: int) -> dict[str, Question]:
     return {f"q{i}": Question(q.type, f"{q.instructions} (check {i + 1})", q.options) for i in range(n)}
 
 
-def bench(engine: DecisionEngine, items: list[Item], counts: list[int]) -> list[dict[str, float]]:
+def mixed_questions(item: Item, n: int) -> dict[str, Question]:
+    """n realistic, different questions about one state: the item's own question plus the task
+    families that fit the state's kind (tool call or text), then numbered variants once those run out."""
+    from os1.tasks import FAMILIES
+
+    st = item.state
+    kind = "tool_call" if isinstance(st, dict) and "tool_name" in st else "text"
+    base = [item.question] + [f.question() for f in FAMILIES if f.kind == kind]
+    out: dict[str, Question] = {}
+    for i in range(n):
+        q = base[i % len(base)]
+        rnd = i // len(base)
+        out[f"q{i}"] = q if rnd == 0 else Question(q.type, f"{q.instructions} (check {rnd + 1})", q.options)
+    return out
+
+
+def _pct(xs: list[float], p: float) -> float:
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, max(0, math.ceil(p * len(xs)) - 1))]
+
+
+def bench(engine: DecisionEngine, items: list[Item], counts: list[int], mixed: bool = False,
+          separate: bool = True) -> list[dict[str, float]]:
     rows = []
+    make = mixed_questions if mixed else (lambda it, n: question_variants(it.question, n))
     for n in counts:
         sep_ms, eng_ms, bat_ms = [], [], []
         for it in items:
-            qs = question_variants(it.question, n)
-            t0 = time.perf_counter()
-            for qid, q in qs.items():  # what a single-question API does: re-read the state every time
-                engine.be.predict(Item(qid, "bench", it.state, q, 0))
-            sep_ms.append((time.perf_counter() - t0) * 1000)
-            eng_ms.append(engine.answer(it.state, qs, batched=False).latency_ms)
+            qs = make(it, n)
+            if separate:
+                t0 = time.perf_counter()
+                for qid, q in qs.items():  # what a single-question API does: re-read the state every time
+                    engine.be.predict(Item(qid, "bench", it.state, q, 0))
+                sep_ms.append((time.perf_counter() - t0) * 1000)
+            if not isinstance(engine.be, GGUFBackend):
+                eng_ms.append(engine.answer(it.state, qs, batched=False).latency_ms)
             bat_ms.append(engine.answer(it.state, qs, batched=True).latency_ms)
-        sep, eng, bat = (statistics.median(x) for x in (sep_ms, eng_ms, bat_ms))
-        rows.append({"questions": n, "separate_ms": sep, "engine_ms": eng, "batched_ms": bat,
-                     "speedup": sep / max(eng, 1e-9), "batched_speedup": sep / max(bat, 1e-9)})
+        med = lambda x: statistics.median(x) if x else float("nan")  # noqa: E731
+        sep = med(sep_ms)
+        rows.append({"questions": n, "separate_ms": sep, "engine_ms": med(eng_ms), "batched_ms": med(bat_ms),
+                     "batched_p95_ms": _pct(bat_ms, 0.95), "speedup": sep / max(med(eng_ms), 1e-9),
+                     "batched_speedup": sep / max(med(bat_ms), 1e-9)})
     return rows
 
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="os1.engine", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--backend", default="hf", choices=["hf", "os1"])
+    p.add_argument("--backend", default="hf", choices=["hf", "os1", "gguf"])
     p.add_argument("--model", required=True)
     p.add_argument("--adapter", default=None)
+    p.add_argument("--tokenizer", default=None, help="gguf: the Hugging Face tokenizer (default: the .gguf's folder)")
+    p.add_argument("--quantize", default=None, help="hf/os1: '4bit' for 7B models on a T4")
     p.add_argument("--file", required=True, help="a dataset .jsonl to take states from")
     p.add_argument("--n-items", type=int, default=10)
     p.add_argument("--questions", default="1,4,8", help="question counts to time, comma separated")
+    p.add_argument("--mixed", action="store_true", help="different realistic questions per state (task families)")
+    p.add_argument("--no-separate", action="store_true", help="skip the one-call-per-question baseline")
+    p.add_argument("--json", default=None, help="also write the rows to this .json file")
     p.add_argument("--dtype", default="auto")
     a = p.parse_args(argv)
-    kw: dict[str, Any] = {"dtype": a.dtype}
+    kw: dict[str, Any] = {}
+    if a.backend == "gguf":
+        kw["tokenizer"] = a.tokenizer
+    else:
+        kw["dtype"] = a.dtype
+        if a.quantize:
+            kw["quantize"] = a.quantize
     if a.backend == "os1":
         kw["adapter"] = a.adapter
     eng = DecisionEngine.load(a.backend, a.model, **kw)
     items = load_items(a.file)[: a.n_items]
     engine_warm = eng.answer(items[0].state, {"w": items[0].question})  # load kernels / caches
     del engine_warm
-    rows = bench(eng, items, [int(x) for x in a.questions.split(",")])
-    print(f"model {eng.model_name}, {len(items)} states from {a.file} (median ms per state)")
-    print("| Questions | Separate prompts (ms) | Shared state, one by one (ms) | Shared state, batched (ms) | Speedup (batched) |")
-    print("| --- | --- | --- | --- | --- |")
+    rows = bench(eng, items, [int(x) for x in a.questions.split(",")], a.mixed, not a.no_separate)
+    print(f"model {eng.model_name}, {len(items)} states from {a.file} "
+          f"({'mixed task questions' if a.mixed else 'variants of one question'}; median ms per state)")
+    print("| Questions | Separate prompts (ms) | Shared state, one by one (ms) | Shared state, batched p50 (ms) "
+          "| Batched p95 (ms) | Speedup (batched) |")
+    print("| --- | --- | --- | --- | --- | --- |")
     for r in rows:
         print(f"| {r['questions']} | {r['separate_ms']:.0f} | {r['engine_ms']:.0f} | {r['batched_ms']:.0f} "
-              f"| {r['batched_speedup']:.2f}x |")
+              f"| {r['batched_p95_ms']:.0f} | {r['batched_speedup']:.2f}x |")
+    if a.json:
+        import json
+
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump({"model": eng.model_name, "file": a.file, "mixed": a.mixed, "rows": rows}, f, indent=2)
 
 
 if __name__ == "__main__":

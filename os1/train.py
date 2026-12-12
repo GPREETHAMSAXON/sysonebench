@@ -71,7 +71,8 @@ class TrainConfig:
     log_every: int = 50
     save_every: int = 1000
     max_minutes: float = 0.0  # 0 = no time limit
-    retry_oom: bool = True  # retry an out-of-memory item once with half the options
+    retry_oom: bool = True  # retry an out-of-memory item with half the options, then with a detached prompt
+    detach_prefix_tokens: int = 0  # prompts longer than this run without gradients from the start (0 = only on OOM)
     device: str | None = None
 
 
@@ -87,11 +88,16 @@ def sample_options(n: int, gold: int, k: int, rng: random.Random) -> tuple[list[
     return idxs, idxs.index(gold)
 
 
-def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: str, pad_id: int):
+def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: str, pad_id: int,
+                  detach_prefix: bool = False):
     """Sum of log-probabilities of each continuation given the prefix, differentiable.
 
     The prefix runs once; its key/value cache is repeated across the options. Same maths as
     HFLocalBackend._scores_cached, without the deepcopy (which would break autograd).
+
+    detach_prefix: run all but the last prompt token without gradients (no activations kept), so a
+    1,500-token prompt fits in memory on a T4 for a 7B model. The last prompt token and the answer
+    tokens still get gradients, so the item still trains the adapter. The scores are identical.
     """
     import torch
 
@@ -101,7 +107,14 @@ def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: st
     cache_kw = "cache" if "cache" in params else "past_key_values"
     keep = {"logits_to_keep": 1} if "logits_to_keep" in params else {}
 
-    out = lm(input_ids=torch.tensor([prefix], device=device), use_cache=True, **keep)
+    if detach_prefix and len(prefix) > 1:
+        with torch.no_grad():
+            head = lm(input_ids=torch.tensor([prefix[:-1]], device=device), use_cache=True, **keep)
+        head_cache = getattr(head, "cache", None) or getattr(head, "past_key_values", None)
+        out = lm(input_ids=torch.tensor([prefix[-1:]], device=device), use_cache=True, **keep,
+                 **{cache_kw: head_cache})
+    else:
+        out = lm(input_ids=torch.tensor([prefix], device=device), use_cache=True, **keep)
     first_logp = torch.log_softmax(out.logits[0, -1].float(), dim=-1)
     totals = torch.stack([first_logp[c[0]] for c in conts])
     L = max(len(c) - 1 for c in conts)
@@ -302,7 +315,7 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
 
     history: list[dict[str, float]] = []
     win = {"loss": 0.0, "ce": 0.0, "brier": 0.0, "acc": 0.0, "n": 0}
-    stats = {"skipped": 0, "oom": 0, "nonfinite": 0, "retried": 0}
+    stats = {"skipped": 0, "oom": 0, "nonfinite": 0, "retried": 0, "detached": 0}
     t0 = time.perf_counter()
     oom_items: list[dict[str, Any]] = []  # which items ran out of memory, to tune the next run
     budget_s = cfg.max_minutes * 60
@@ -315,7 +328,9 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             torch.cuda.empty_cache()
 
     def run_item(item: Item) -> tuple[float, float, float, int] | None:
-        """Forward + backward for one item; None if it was skipped. Never raises out-of-memory."""
+        """Forward + backward for one item; None if it was skipped. Never raises out-of-memory.
+        Out of memory -> retry with half the options -> retry with the prompt run without gradients
+        (only its last token and the answer tokens get gradients) -> drop the item."""
         prompt, answers = text_prompt(item)
         prefix = chat_prefix_ids(tok, prompt)
         if len(prefix) > cfg.max_prompt_tokens:
@@ -323,42 +338,42 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             return None
         soft = item.meta.get("soft")
         k = cfg.max_options
+        detach = bool(cfg.detach_prefix_tokens) and len(prefix) > cfg.detach_prefix_tokens
+        if detach:
+            stats["detached"] += 1
+        halved = False
         while True:
             idxs, gold_pos = sample_options(len(answers), item.label, k, rng)
             conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
             target = [soft[i] for i in idxs] if soft else None
             if target is not None and sum(target) <= 0:
                 target = None
+            stage = "forward"
             try:
-                scores = option_scores(model, prefix, conts, device, pad_id)
+                scores = option_scores(model, prefix, conts, device, pad_id, detach_prefix=detach)
                 loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
-                break
+                if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
+                    stats["nonfinite"] += 1
+                    return None
+                stage = "backward"
+                scaler.scale(loss / accum).backward()
+                return float(loss.detach()), ce, brier, correct
             except OOM_ERRORS:
-                # One oversized item (long state x many options) must not end a multi-hour run. Free memory,
-                # then retry once with half the options (gold kept); if that also fails, drop the item.
+                # One oversized item (long state x many options) must not end a multi-hour run.
                 scores = loss = None
                 free_memory()
-                if cfg.retry_oom and len(idxs) > 2 and k == cfg.max_options:
-                    k = max(2, len(idxs) // 2)
+                if cfg.retry_oom and not halved and len(idxs) > 2:
+                    k, halved = max(2, len(idxs) // 2), True
                     stats["retried"] += 1
+                    continue
+                if cfg.retry_oom and not detach:
+                    detach = True
+                    stats["detached"] += 1
                     continue
                 stats["oom"] += 1
                 oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
-                                  "options": len(idxs), "stage": "forward"})
+                                  "options": len(idxs), "stage": stage})
                 return None
-        if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
-            stats["nonfinite"] += 1
-            return None
-        try:
-            scaler.scale(loss / accum).backward()
-        except OOM_ERRORS:  # out of memory in the backward pass: drop the item (gradients already partial)
-            stats["oom"] += 1
-            oom_items.append({"id": item.id, "dataset": item.dataset, "prompt_tokens": len(prefix),
-                              "options": len(conts), "stage": "backward"})
-            scores = loss = None
-            free_memory()
-            return None
-        return float(loss.detach()), ce, brier, correct
 
     step_i = 0
     while step_i < n_items:
@@ -406,10 +421,12 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             "history": history, "items_trained": n_items * world, "items_planned": planned_items,
             "processes": world, "minutes": (time.perf_counter() - t0) / 60,
             "skipped_long_prompts": totals["skipped"], "skipped_out_of_memory": totals["oom"],
-            "retried_out_of_memory": totals["retried"], "skipped_nonfinite": totals["nonfinite"],
+            "retried_out_of_memory": totals["retried"], "detached_prompts": totals["detached"],
+            "skipped_nonfinite": totals["nonfinite"],
             "out_of_memory_items": oom_items}, indent=2), encoding="utf-8")
     log(f"saved adapter to {out / 'adapter'} (skipped {totals['skipped']} prompts longer than {cfg.max_prompt_tokens} "
-        f"tokens, {totals['oom']} items that ran out of memory; {totals['retried']} retried with fewer options)")
+        f"tokens, {totals['oom']} items that ran out of memory; {totals['retried']} retried with fewer options, "
+        f"{totals['detached']} trained with the prompt detached)")
     if totals["nonfinite"]:
         log(f"{totals['nonfinite']} items had a non-finite loss (fp16 overflow) and were skipped")
     if totals["oom"] > 0.01 * max(1, n_items * world):
@@ -460,6 +477,8 @@ def main(argv: list[str] | None = None) -> None:
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype,
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
+    p.add_argument("--detach-prefix-tokens", type=int, default=0,
+                   help="prompts longer than this train without gradients through the prompt (0 = only after OOM)")
     p.add_argument("--quantize", default=None, help="'4bit' for QLoRA (Phase 5: 7B on a T4; GPU only)")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)

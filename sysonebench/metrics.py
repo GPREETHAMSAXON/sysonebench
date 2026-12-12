@@ -100,6 +100,27 @@ def ordinal_bias(probs: list[list[float]], labels) -> float:
     return float(np.mean([int(np.argmax(p)) - int(y) for p, y in zip(probs, labels)]))
 
 
+def auroc(scores, labels) -> float:
+    """Area under the ROC curve of `scores` for the positive class (label 1); ties count half.
+    NaN when only one class is present."""
+    pos = [s for s, y in zip(scores, labels) if int(y) == 1]
+    neg = [s for s, y in zip(scores, labels) if int(y) == 0]
+    if not pos or not neg:
+        return float("nan")
+    allv = sorted((s, i) for i, s in enumerate(list(pos) + list(neg)))
+    ranks = [0.0] * len(allv)
+    i = 0
+    while i < len(allv):  # average ranks over ties
+        j = i
+        while j + 1 < len(allv) and allv[j + 1][0] == allv[i][0]:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[allv[k][1]] = (i + j) / 2 + 1
+        i = j + 1
+    r_pos = sum(ranks[: len(pos)])
+    return float((r_pos - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
+
+
 def aurc(conf, correct) -> float:
     """Area under the risk-coverage curve (lower is better).
 

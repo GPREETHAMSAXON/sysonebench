@@ -44,13 +44,19 @@ class YesNo:
 
 @dataclass(frozen=True)
 class Choice:
-    """Pick one option. Options are names, or a dict name -> description."""
+    """Pick one option. Options are names, or a dict name -> description. With abstain=True the
+    server also asks "does none of these options fit?" in the same pass; the answer's p_abstain
+    holds P(none fits)."""
     instructions: str
     options: Union[list[str], tuple[str, ...], Mapping[str, str]]
+    abstain: bool = False
 
     def to_json(self) -> dict[str, Any]:
         crit = dict(self.options) if isinstance(self.options, Mapping) else list(self.options)
-        return {"type": "choice", "instructions": self.instructions, "criteria": crit}
+        out = {"type": "choice", "instructions": self.instructions, "criteria": crit}
+        if self.abstain:
+            out["abstain"] = True
+        return out
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,7 @@ class Answer:
     calibrated: bool
     confidence: float | None = None   # Jev-style confidence (choice / score)
     score: float | None = None        # score questions: expected level on a 0..1 scale
+    p_abstain: float | None = None    # choice asked with abstain=True: P(none of the options fits)
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
@@ -95,7 +102,8 @@ class Answer:
         probs = {k: float(v) for k, v in d["probabilities"].items()}
         ans = d.get("choice") if d["type"] == "choice" else d.get("level")
         return cls(d["type"], ans, probs, float(d["p_correct"]), d.get("act"), bool(d.get("calibrated")),
-                   confidence=d.get("confidence"), score=d.get("score"), raw=dict(d))
+                   confidence=d.get("confidence"), score=d.get("score"),
+                   p_abstain=float(d["abstain"]) if d.get("abstain") is not None else None, raw=dict(d))
 
 
 @dataclass

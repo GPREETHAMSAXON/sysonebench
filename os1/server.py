@@ -30,6 +30,7 @@ from typing import Any, Literal, Union
 
 from pydantic import BaseModel
 
+from os1.abstain import abstain_question
 from os1.calibration import CalibrationSet
 from os1.engine import DecisionEngine
 from sysonebench.metrics import jev_confidence
@@ -42,6 +43,7 @@ class QuestionIn(BaseModel):
     type: Literal["choice", "score", "noul"]
     instructions: str
     criteria: Union[dict[str, str], list[Any], None] = None
+    abstain: bool = False  # choice only: also ask "does none of these options fit?" (same pass)
 
 
 class SystemOneRequest(BaseModel):
@@ -118,11 +120,19 @@ def create_app(engine: DecisionEngine, calibration: CalibrationSet | None = None
             qs = {qid: to_question(spec) for qid, spec in req.questions.items()}
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
+        companions = {f"{qid}::abstain": abstain_question(q) for qid, q in qs.items()
+                      if q.type == "choice" and req.questions[qid].abstain}
         with lock:
-            res = engine.answer(req.state, qs)
+            res = engine.answer(req.state, {**qs, **companions})
+        answers = {qid: format_answer(q, res.probs[qid], calibration) for qid, q in qs.items()}
+        for cid, cq in companions.items():
+            p_yes = cs_probs = res.probs[cid]
+            if calibration is not None:
+                cs_probs = calibration.apply(cq, p_yes)[0]
+            answers[cid.rsplit("::", 1)[0]]["abstain"] = cs_probs[1]
         return {
             "model": engine.model_name,
-            "answers": {qid: format_answer(q, res.probs[qid], calibration) for qid, q in qs.items()},
+            "answers": answers,
             "usage": {"input_tokens": res.total_prompt_tokens, "shared_tokens": res.shared_tokens},
             "latency_ms": res.latency_ms,
         }

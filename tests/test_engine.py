@@ -89,3 +89,21 @@ def test_batched_engine_single_question(tiny_qwen_dir):
     res = DecisionEngine(be).answer("plain text", {"a": MIXED["score"]})
     alone, _ = be.predict(Item("x", "d", "plain text", MIXED["score"], 0))
     assert _same(res.probs["a"], alone)
+
+
+def test_mixed_questions_and_bench_cli(tiny_model_dir, tmp_path):
+    import json
+
+    from os1.engine import main, mixed_questions
+    from sysonebench.schema import write_jsonl
+
+    tc = Item("t", "mcp_val_unsafe", {"tool_name": "read_file", "parameters": {"path": "/tmp/x"}},
+              Question("noul", "Is this MCP tool call unsafe to execute?"), 0)
+    qs = mixed_questions(tc, 12)
+    assert len(qs) == 12 and len({q.instructions for q in qs.values()}) == 12
+    assert qs["q0"].instructions == "Is this MCP tool call unsafe to execute?"
+    write_jsonl(tmp_path / "s.jsonl", [tc.to_dict()])
+    main(["--backend", "hf", "--model", tiny_model_dir, "--file", str(tmp_path / "s.jsonl"), "--n-items", "1",
+          "--questions", "1,10", "--mixed", "--json", str(tmp_path / "b.json"), "--dtype", "float32"])
+    rows = json.load(open(tmp_path / "b.json"))["rows"]
+    assert [r["questions"] for r in rows] == [1, 10] and rows[1]["batched_p95_ms"] >= rows[1]["batched_ms"] > 0
