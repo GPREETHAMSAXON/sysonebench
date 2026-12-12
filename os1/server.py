@@ -43,7 +43,7 @@ class QuestionIn(BaseModel):
     type: Literal["choice", "score", "noul"]
     instructions: str
     criteria: Union[dict[str, str], list[Any], None] = None
-    abstain: bool = False  # choice only: also ask "does none of these options fit?" (same pass)
+    abstain: bool = False  # choice only: also ask "does one of these options fit?"; abstain = P(no)
 
 
 class SystemOneRequest(BaseModel):
@@ -129,7 +129,7 @@ def create_app(engine: DecisionEngine, calibration: CalibrationSet | None = None
             p_yes = cs_probs = res.probs[cid]
             if calibration is not None:
                 cs_probs = calibration.apply(cq, p_yes)[0]
-            answers[cid.rsplit("::", 1)[0]]["abstain"] = cs_probs[1]
+            answers[cid.rsplit("::", 1)[0]]["abstain"] = cs_probs[0]  # P(no option fits)
         return {
             "model": engine.model_name,
             "answers": answers,

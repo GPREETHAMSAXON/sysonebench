@@ -1,15 +1,19 @@
-"""Abstain: "does none of these options fit?", asked next to any choice question.
+"""Abstain: "does one of these options fit?", asked next to any choice question; P(no) = abstain.
 
 The master plan promises a built-in abstain signal on every question (Jev's "companion Noul"
 pattern, made native). OS1 reads answers from option likelihoods, so abstain is a companion yes/no
-question that lists the options and asks whether none of them fits. It runs in the same shared pass
-over the state as the choice question itself, so it costs one extra question, not a second call.
+question that lists the options and asks whether one of them fits; the abstain probability is P(no).
+It runs in the same shared pass over the state as the choice question itself.
+
+The question is phrased positively on purpose. The first version asked "does NONE of these options
+fit?"; every model, untrained and trained, read the negation backwards (AUROC 0.06-0.24, i.e. the right
+signal with the sign flipped: 0.76-0.94 once inverted).
 
 Training and evaluation data come from labelled choice sets, with no teacher involved:
 
-* the item's gold option is removed from the list -> "none fits" = yes
-* the gold option is kept among the listed options -> "none fits" = no
-* clinc150's real out-of-scope requests -> yes (their "out of scope" option is never listed)
+* the item's gold option is removed from the list -> "one fits" = no (abstain)
+* the gold option is kept among the listed options -> "one fits" = yes
+* clinc150's real out-of-scope requests -> no (their "out of scope" option is never listed)
 
 Long option lists (clinc150 has 151) are cut to `k` options so prompts stay short; the gold option is
 always among them when the answer is "no".
@@ -30,11 +34,11 @@ from pathlib import Path
 from sysonebench.schema import Item, Question, load_items, write_jsonl
 
 OOS = "out of scope (none of these)"
-SUFFIX = "Does none of these options fit?"
+SUFFIX = "Does one of these options fit?"
 
 
 def abstain_question(q: Question, options: list[str] | None = None) -> Question:
-    """The companion yes/no question for a choice question (yes = abstain)."""
+    """The companion yes/no question for a choice question (no = abstain)."""
     opts = [o for o in (options if options is not None else (q.options or [])) if o != OOS]
     listed = "\n".join(f"- {o}" for o in opts)
     return Question("noul", f"{q.instructions}\nOptions:\n{listed}\n{SUFFIX}")
@@ -52,11 +56,11 @@ def make_items(items: list[Item], rng: random.Random, k: int = 20, drop_frac: fl
         gold = opts[it.label]
         pool = [o for o in opts if o not in (gold, OOS)]
         if gold == OOS:  # a real out-of-scope request
-            shown, label = rng.sample(pool, min(k, len(pool))), 1
+            shown, label = rng.sample(pool, min(k, len(pool))), 0
         elif rng.random() < drop_frac:  # the right answer is not listed
-            shown, label = rng.sample(pool, min(k, len(pool))), 1
+            shown, label = rng.sample(pool, min(k, len(pool))), 0
         else:
-            shown, label = rng.sample(pool, min(k - 1, len(pool))) + [gold], 0
+            shown, label = rng.sample(pool, min(k - 1, len(pool))) + [gold], 1
         if len(shown) < 2:
             continue
         rng.shuffle(shown)
@@ -82,13 +86,13 @@ def cmd_build(a: argparse.Namespace) -> None:
             rows = rows[: a.n] if a.n else rows
             dst = Path(a.out) / f"abstain_{name}.jsonl"
             write_jsonl(dst, (it.to_dict() for it in rows))
-            print(f"abstain_{name}: {len(rows)} items ({sum(it.label for it in rows)} 'none fits') -> {dst}")
+            print(f"abstain_{name}: {len(rows)} items ({sum(1 - it.label for it in rows)} 'none fits') -> {dst}")
         return
     rows = [it for v in per.values() for it in v]
     rng.shuffle(rows)
     rows = rows[: a.n] if a.n else rows
     write_jsonl(a.out, (it.to_dict() for it in rows))
-    print(f"{Path(a.out).stem}: {len(rows)} items ({sum(it.label for it in rows)} 'none fits') from "
+    print(f"{Path(a.out).stem}: {len(rows)} items ({sum(1 - it.label for it in rows)} 'none fits') from "
           f"{', '.join(per)} -> {a.out}")
 
 

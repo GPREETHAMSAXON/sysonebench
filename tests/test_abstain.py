@@ -23,7 +23,7 @@ def test_make_items_labels_follow_the_listed_options():
         gold = OPTS[orig.label]
         listed = f"- {gold}\n" in a.question.instructions
         assert ab.OOS not in a.question.instructions
-        assert a.label == (0 if listed else 1)  # "none fits" exactly when the right answer is missing
+        assert a.label == (1 if listed else 0)  # "one fits" exactly when the right answer is listed
         assert a.meta["options_shown"] <= 8
     assert any(a.label == 0 for a in out) and any(a.label == 1 for a in out)
 

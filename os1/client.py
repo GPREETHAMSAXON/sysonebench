@@ -45,7 +45,7 @@ class YesNo:
 @dataclass(frozen=True)
 class Choice:
     """Pick one option. Options are names, or a dict name -> description. With abstain=True the
-    server also asks "does none of these options fit?" in the same pass; the answer's p_abstain
+    server also asks "does one of these options fit?" in the same pass; the answer's p_abstain
     holds P(none fits)."""
     instructions: str
     options: Union[list[str], tuple[str, ...], Mapping[str, str]]

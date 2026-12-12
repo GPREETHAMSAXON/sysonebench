@@ -76,6 +76,13 @@ class DecisionEngine:
             return EngineResult(probs={})
         if isinstance(self.be, GGUFBackend):  # llama.cpp re-uses its own KV cache across questions
             return self._answer_gguf(state, questions)
+        if batched and len(questions) == 1 and hasattr(self.be, "predict"):
+            # One question: a single pass over the whole prompt beats splitting it into a shared part
+            # and an own part (measured on a T4: 40 ms against 72 ms for OS1 v1).
+            (qid, q), = questions.items()
+            t0 = time.perf_counter()
+            probs, _ = self.be.predict(Item(qid, "engine", state, q, 0))
+            return EngineResult(probs={qid: list(probs)}, latency_ms=(time.perf_counter() - t0) * 1000)
         if batched:
             return self._answer_batched(state, questions)
         return self._answer_sequential(state, questions)
