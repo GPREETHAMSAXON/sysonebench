@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 
 from sysonebench.backends import JevBackend, OutOfCredits
@@ -99,3 +100,29 @@ def test_run_forces_one_repeat_for_jev(tmp_path, monkeypatch, capsys):
     f.write_text("".join(json.dumps(_item(f"x{k}", "trec").to_dict()) + "\n" for k in range(2)))
     cli.main(["run", "--backend", "jev", "--datasets", str(f), "--out", str(tmp_path / "o.jsonl")])
     assert len(calls) == 2
+
+
+def test_calibrated_rerun_never_fits_on_sample(tmp_path, capsys):
+    import calibrated_rerun as cr
+    import compare_subset as cs
+
+    rng = np.random.default_rng(0)
+    os1, jev = [], []
+    for k in range(200):  # right 80% of the time but underconfident: 0.6 on its pick
+        y = int(rng.integers(0, 2))
+        pick = y if rng.random() < 0.8 else 1 - y
+        probs = [0.6, 0.4] if pick == 0 else [0.4, 0.6]
+        os1.append({"item_id": f"i{k}", "dataset": "offensive", "qtype": "noul", "label": y, "backend": "os1",
+                    "model": "os1:os1-7b-v2", "run": 0, "probs": probs, "latency_ms": 1.0})
+    for k in range(5):
+        jev.append({**os1[k], "backend": "jev", "model": "jev-1.14.0", "probs": [0.5, 0.5]})
+    (tmp_path / "os1.jsonl").write_text("".join(json.dumps(p) + "\n" for p in os1))
+    (tmp_path / "jev.jsonl").write_text("".join(json.dumps(p) + "\n" for p in jev))
+    out = tmp_path / "cal.jsonl"
+    cr.main(["--preds", str(tmp_path / "os1.jsonl"), "--sample", str(tmp_path / "jev.jsonl"), "--out", str(out)])
+    rows = [json.loads(l) for l in out.read_text().splitlines()]
+    assert len(rows) == 5 and all(r["model"] == "os1:os1-7b-v2+cal" for r in rows)
+    assert all(max(r["probs"]) > 0.7 for r in rows)  # sharpened toward the 80% it actually earns
+    capsys.readouterr()
+    cs.main([str(tmp_path / "jev.jsonl"), str(tmp_path / "os1.jsonl"), str(out), "--reference", "jev:jev-1.14.0"])
+    assert "os1:os1-7b-v2+cal" in capsys.readouterr().out

@@ -1,0 +1,110 @@
+"""Apply OS1's calibration to its answers on the Jev sample, without letting the calibrator see
+those items, so the Jev comparison can be rerun with calibrated OS1 at no credit cost.
+
+For each dataset, a calibrator is fitted (same method as `fit-calibration`) on OS1's answers to
+every OTHER item of that dataset, then applied to the sampled items. The shipped calibration file
+is not used here, because it was fitted on these same evaluation answers, sampled items included.
+It also prints a 5-fold cross-fitted before/after on all shared items, a far larger sample than
+the 18 Jev items, to show what calibration does to OS1 on each set.
+
+    python scripts\\calibrated_rerun.py --preds "results\\os1-7b-v2-results\\results\\v2-*.jsonl" ^
+        --sample results\\jev\\jev-1.14.0.jsonl --out results\\jev\\os1-7b-v2-cal.jsonl
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from os1.calibration import fit_calibrator  # noqa: E402
+from sysonebench import metrics as M  # noqa: E402
+
+
+def load_preds(patterns: list[str]) -> dict[str, dict[str, dict]]:
+    """dataset -> item_id -> prediction (run 0, no error)."""
+    out: dict[str, dict[str, dict]] = {}
+    for pat in patterns:
+        for path in sorted(glob.glob(pat)):
+            for line in open(path, encoding="utf-8"):
+                if line.strip():
+                    p = json.loads(line)
+                    if p.get("probs") and not p.get("error") and p.get("run", 0) == 0:
+                        out.setdefault(p["dataset"], {}).setdefault(p["item_id"], p)
+    return out
+
+
+def _stats(probs: np.ndarray, labels: np.ndarray) -> tuple[float, float, float]:
+    correct = (probs.argmax(1) == labels).astype(int)
+    brier = (M.brier_binary(probs[:, 1], labels) if probs.shape[1] == 2 else M.brier_multiclass(probs, labels))
+    return float(correct.mean()), float(M.ece(probs.max(1), correct)), float(brier)
+
+
+def crossfit(probs: np.ndarray, labels: np.ndarray, folds: int = 5, seed: int = 0) -> np.ndarray:
+    """Every item calibrated by a calibrator that never saw it."""
+    idx = np.random.default_rng(seed).permutation(len(labels))
+    out = np.zeros_like(probs)
+    for f in range(folds):
+        test = idx[f::folds]
+        train = np.setdiff1d(idx, test)
+        cal = fit_calibrator(probs[train], labels[train], seed=seed)
+        out[test] = [cal.apply(r) for r in probs[test]]
+    return out
+
+
+def rerun(preds: dict[str, dict[str, dict]], sample_ids: dict[str, set[str]], suffix: str = "+cal",
+          min_fit: int = 50) -> tuple[list[dict], list[str]]:
+    rows, report = [], []
+    report.append("| Dataset | n | Acc raw | Acc cal | ECE raw | ECE cal | Brier raw | Brier cal |")
+    report.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for ds in sorted(sample_ids):
+        have = preds.get(ds, {})
+        rest = [p for i, p in have.items() if i not in sample_ids[ds]]
+        if len(rest) < min_fit:
+            report.append(f"| {ds} | {len(rest)} | skipped: fewer than {min_fit} other items to fit on | | | | | |")
+            continue
+        X = np.array([p["probs"] for p in rest], dtype=float)
+        y = np.array([p["label"] for p in rest])
+        cal = fit_calibrator(X, y)
+        for iid in sorted(sample_ids[ds]):
+            if iid in have:
+                p = dict(have[iid])
+                p["probs"] = cal.apply(p["probs"])
+                p["model"] = p["model"] + suffix
+                rows.append(p)
+        allp = np.array([p["probs"] for p in have.values()], dtype=float)
+        ally = np.array([p["label"] for p in have.values()])
+        a0, e0, b0 = _stats(allp, ally)
+        a1, e1, b1 = _stats(crossfit(allp, ally), ally)
+        report.append(f"| {ds} | {len(ally)} | {a0:.3f} | {a1:.3f} | {e0:.3f} | {e1:.3f} | {b0:.3f} | {b1:.3f} |")
+    return rows, report
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--preds", nargs="+", required=True, help="OS1 prediction .jsonl files or globs")
+    ap.add_argument("--sample", required=True, help="the Jev predictions file: its items are the sample")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    sample: dict[str, set[str]] = {}
+    for line in open(a.sample, encoding="utf-8"):
+        if line.strip():
+            p = json.loads(line)
+            sample.setdefault(p["dataset"], set()).add(p["item_id"])
+    rows, report = rerun(load_preds(a.preds), sample)
+    print("Calibration on all shared items, 5-fold cross-fitted (each item calibrated without seeing it):\n")
+    print("\n".join(report))
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    with open(a.out, "w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    print(f"\nwrote {len(rows)} calibrated OS1 answers on the Jev sample to {a.out}")
+
+
+if __name__ == "__main__":
+    main()
