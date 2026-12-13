@@ -22,7 +22,7 @@ from typing import Any, Protocol
 import httpx
 
 from .prompts import SYSTEM, letter_prompt, text_prompt
-from .schema import Item, normalize
+from .schema import Item, Question, normalize
 
 
 class Backend(Protocol):
@@ -273,25 +273,34 @@ class HFLocalBackend:
         return scores
 
 
-class JevBackend:
-    """TypeSafe Jev via its REST API. Request shape from docs.typesafe.ai quickstart.
+class OutOfCredits(RuntimeError):
+    """The Jev API answered 402: the balance cannot cover the call (it is not charged)."""
 
-    The response parsing is defensive because the docs do not publish the full schema:
-    check a few raw responses (``--debug``) before trusting a large run.
+
+class JevBackend:
+    """Jev through a /v1/systemone endpoint: TypeSafe's own API (default) or a compatible one such as
+    jev-ai.pro (``--base-url https://jev-ai.pro/api``).
+
+    Answer formats (jev-ai.pro docs, Dec 2026): noul -> {"noul": P(yes)}; choice -> {"choice", "confidence",
+    "probabilities": {label: p}}; score -> {"score", "confidence", "legend": {"0": label, ...},
+    "probabilities": {"0": p, "1": p, ...}}. Check a few raw responses (``sysonebench probe``) before a large run.
+    The key comes from JEV_AI_API_KEY (or TYPESAFE_API_KEY); it is never written to any output file.
     """
 
     name = "jev"
     URL = "https://api.typesafe.ai/v1/systemone"
 
     def __init__(self, model: str = "jev-1.14.0", api_key: str | None = None, url: str | None = None,
-                 timeout: float = 30.0, client: httpx.Client | None = None, base_url: str | None = None,
+                 timeout: float = 60.0, client: httpx.Client | None = None, base_url: str | None = None,
                  **_: Any) -> None:
         self.model = model
-        # base_url lets the same client test any Jev-compatible server, e.g. a local OS1 server.
-        self.url = url or (base_url.rstrip("/") + "/v1/systemone" if base_url else self.URL)
-        key = api_key or os.environ.get("TYPESAFE_API_KEY", "")
+        # base_url lets the same client test any Jev-compatible server, e.g. jev-ai.pro or a local OS1 server.
+        self.base = base_url.rstrip("/") if base_url else None
+        self.url = url or (self.base + "/v1/systemone" if self.base else self.URL)
+        key = api_key or os.environ.get("JEV_AI_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")
         self.client = client or httpx.Client(timeout=timeout)
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        self.out_of_credits = False
 
     def request_body(self, item: Item) -> dict[str, Any]:
         q = item.question
@@ -302,28 +311,41 @@ class JevBackend:
             spec["criteria"] = list(q.options or [])
         return {"state": item.state, "model": self.model, "questions": {"q": spec}}
 
-    def predict(self, item: Item) -> tuple[list[float], bool]:
-        r = self.client.post(self.url, json=self.request_body(item), headers=self.headers)
-        self.last_response = _raw(r)
-        r.raise_for_status()
-        ans = r.json()["answers"]["q"]
-        q = item.question
+    @staticmethod
+    def parse(q: Question, ans: dict[str, Any]) -> tuple[list[float], bool]:
         if q.type == "noul":
             p = float(ans["noul"])
             return [1.0 - p, p], False
         probs = ans.get("probabilities")
-        opts = q.options or []
+        opts = list(q.options or [])
         if isinstance(probs, dict) and probs:
+            if q.type == "score" and all(str(k).isdigit() for k in probs):  # {"0": p, "1": p, ...}
+                vals = [float(probs.get(str(i), 0.0)) for i in range(len(opts))]
+                return normalize(vals), len(probs) != len(opts)
             missing = [o for o in opts if o not in probs]
             vals = [float(probs.get(o, 0.0)) for o in opts]
-            return normalize(vals), bool(missing)
+            if sum(vals) > 0:
+                return normalize(vals), bool(missing)
         if isinstance(probs, list) and len(probs) == len(opts):
             return normalize(float(x) for x in probs), False
         # Fall back to a one-hot on the returned value; calibration metrics will be poor.
         val = ans.get(q.type)
         if q.type == "choice" and val in opts:
             return [1.0 if o == val else 0.0 for o in opts], True
+        if q.type == "score" and isinstance(val, (int, float)) and 0 <= int(val) < len(opts):
+            return [1.0 if i == int(val) else 0.0 for i in range(len(opts))], True
         raise ValueError(f"cannot parse Jev answer: {ans!r}")
+
+    def predict(self, item: Item) -> tuple[list[float], bool]:
+        if self.out_of_credits:  # stop spending time once the balance is gone (402 calls are not charged)
+            raise OutOfCredits("Jev balance exhausted earlier in this run")
+        r = self.client.post(self.url, json=self.request_body(item), headers=self.headers)
+        self.last_response = _raw(r)
+        if r.status_code == 402:
+            self.out_of_credits = True
+            raise OutOfCredits("Jev returned 402: insufficient balance (call not charged)")
+        r.raise_for_status()
+        return self.parse(item.question, r.json()["answers"]["q"])
 
 
 BACKENDS = {
