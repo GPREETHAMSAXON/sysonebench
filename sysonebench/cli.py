@@ -76,6 +76,9 @@ def cmd_run(a: argparse.Namespace) -> None:
         if a.backend not in ("hf", "os1"):
             raise SystemExit("--quantize works with the hf and os1 backends")
         kwargs["quantize"] = a.quantize
+    if a.backend == "jev" and a.repeats != 1:
+        print(f"jev: --repeats {a.repeats} would pay for the same item {a.repeats} times; using 1", file=sys.stderr)
+        a.repeats = 1
     backend = make_backend(a.backend, **kwargs)
     total = 0
     for name in _names(a.datasets, a.data):

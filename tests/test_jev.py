@@ -56,3 +56,46 @@ def test_compare_subset_uses_shared_items(tmp_path, capsys):
     cs.main([str(tmp_path / "*.jsonl"), "--reference", "jev:jev-1.14.0"])
     out = capsys.readouterr().out
     assert "| boolq | 10 | jev:jev-1.14.0 | 0.500 |" in out and "| boolq | 10 | os1:os1-7b-v2 | 1.000 |" in out
+    assert "**All datasets pooled**" in out and "| os1:os1-7b-v2 | 10 | 1.000 |" in out and "5 / 0" in out
+
+
+def _item(iid, ds, label=0, text="short text"):
+    q = Question(type="choice", instructions="Which?", options=["a", "b"])
+    return Item(id=iid, dataset=ds, state=text, question=q, label=label)
+
+
+def test_jev_sample_shared_seeded_and_public_only(tmp_path):
+    import jev_sample as js
+
+    data = tmp_path / "data"
+    data.mkdir()
+    items = [_item(f"t{k}", "trec", k % 2) for k in range(20)] + [_item("long", "trec", 0, "x" * 5000)]
+    (data / "trec.jsonl").write_text("".join(json.dumps(i.to_dict()) + "\n" for i in items))
+    preds = {"trec": {f"t{k}": k % 2 for k in range(10)} | {"long": 0}}
+    a, _ = js.sample(preds, str(data), ["trec"], 3, seed=1)
+    b, _ = js.sample(preds, str(data), ["trec"], 3, seed=1)
+    assert [i.id for i in a] == [i.id for i in b] and len(a) == 3
+    assert all(i.id in preds["trec"] and i.id != "long" for i in a)
+    with pytest.raises(SystemExit):
+        js.sample(preds, str(data), ["mcp_guardrail"], 3)
+    with pytest.raises(SystemExit):  # label mismatch: data built differently from the run
+        js.sample({"trec": {"t1": 0}}, str(data), ["trec"], 1)
+
+
+def test_run_forces_one_repeat_for_jev(tmp_path, monkeypatch, capsys):
+    from sysonebench import cli
+
+    calls = []
+
+    class Fake:
+        name, model = "jev", "jev-1.14.0"
+
+        def predict(self, item):
+            calls.append(item.id)
+            return [0.5, 0.5], False
+
+    monkeypatch.setattr(cli, "make_backend", lambda *a, **k: Fake())
+    f = tmp_path / "s.jsonl"
+    f.write_text("".join(json.dumps(_item(f"x{k}", "trec").to_dict()) + "\n" for k in range(2)))
+    cli.main(["run", "--backend", "jev", "--datasets", str(f), "--out", str(tmp_path / "o.jsonl")])
+    assert len(calls) == 2

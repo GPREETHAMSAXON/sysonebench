@@ -53,6 +53,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"models: {models}\nreference: {ref}\n")
     print("| Dataset | n (shared) | Model | Acc | ECE | Brier | Acc vs reference (95% CI) |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
+    pooled: dict[str, list] = {}
+    pooled_conf: dict[str, list] = {}
     for d in datasets:
         have = [m for m in models if (m, d) in data]
         if ref not in have or len(have) < 2:
@@ -77,6 +79,23 @@ def main(argv: list[str] | None = None) -> None:
                 lo, hi = boot_ci(corr - correct[ref])
                 vs = f"{(corr - correct[ref]).mean():+.3f} ({lo:+.3f} to {hi:+.3f})"
             print(f"| {d} | {len(ids)} | {m} | {corr.mean():.3f} | {M.ece(conf, corr):.3f} | {brier:.3f} | {vs} |")
+            pooled.setdefault(m, []).append(corr)
+            pooled_conf.setdefault(m, []).extend(conf)
+    if pooled.get(ref) and len(pooled) > 1:
+        print("\n**All datasets pooled** (items weighted equally):\n")
+        print("| Model | n | Acc | ECE | Acc vs reference (95% CI) | Wins / losses vs reference |")
+        print("| --- | --- | --- | --- | --- | --- |")
+        r = np.concatenate(pooled[ref])
+        for m, parts in sorted(pooled.items()):
+            if sum(len(x) for x in parts) != len(r):
+                continue  # did not cover every dataset the reference did
+            c = np.concatenate(parts)
+            vs, wl = "", ""
+            if m != ref:
+                lo, hi = boot_ci(c - r)
+                vs = f"{(c - r).mean():+.3f} ({lo:+.3f} to {hi:+.3f})"
+                wl = f"{int(((c == 1) & (r == 0)).sum())} / {int(((c == 0) & (r == 1)).sum())}"
+            print(f"| {m} | {len(c)} | {c.mean():.3f} | {M.ece(pooled_conf[m], c):.3f} | {vs} | {wl} |")
     print("\nA 95% interval that includes 0 means the sample cannot tell the two models apart.")
 
 
