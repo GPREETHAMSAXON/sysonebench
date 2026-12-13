@@ -87,7 +87,12 @@ OS1-3B (Qwen2.5-3B-Instruct + LoRA), Phase 3b. All models scored on the same ite
 | Block (unsafe) | 10% | **99.4%** of block decisions | **0.6%** |
 | Allow (safe) | 10% | all 77 allow decisions | 0 errors observed |
 
-Typical latency on a T4 GPU: ~100 ms per request (OS1-3B), ~50 ms (OS1 v1).
+Typical latency on a T4 GPU: ~100 ms per request (OS1-3B), ~50 ms (OS1 v1), ~400 ms (OS1-7B).
+
+**OS1-7B** (Qwen2.5-7B-Instruct in 4-bit + LoRA, Apache-2.0) is the accuracy-first model: gold-set average
+0.725 with ECE about 0.12, CLINC150 0.863, Banking77 0.682, guardrail 0.969, abstain AUROC 0.975 / 0.876 / 0.963
+(CLINC150 out-of-scope / Banking77 / DBpedia), and formality 0.44 / complexity 0.66 against human labels.
+Full results in [`model_cards/os1-7b.md`](model_cards/os1-7b.md).
 
 ---
 
@@ -313,6 +318,10 @@ Training runs on Kaggle (2× T4) with the notebooks in `notebooks/`:
 | 1 | `kaggle_phase1_train.ipynb` | OS1 v0: 1.5B LoRA, cross-entropy + Brier |
 | 2 | `kaggle_phase2.ipynb` | Teacher distillation (Qwen2.5-7B, 4-bit) over 30 question families → OS1 v1 |
 | 3 / 3b | `kaggle_phase3.ipynb` | OS1-3B (fp16 LoRA, time-boxed), gold held-out sets, teacher-filtered hard negatives |
+| 5 | `kaggle_phase5_7b.ipynb` | OS1-7B: 4-bit QLoRA on both GPUs, per-type softening, parameter-disjoint MCP split |
+| 5 | `kaggle_checksets.ipynb`, `kaggle_rubric_teacher.ipynb`, `kaggle_rubric_v2.ipynb` | Models against human check sets; rubric-anchored teacher |
+| 5 | `kaggle_abstain_latency.ipynb` | Abstain baseline; latency at 1 / 10 / 50 questions |
+| 5 | `kaggle_os1_7b_v2.ipynb` | OS1-7B v2 (published as OS1-7B): rubric labels, abstain, long prompts kept |
 
 Core modules: `os1/train.py` (trainer: fp16 loss scaling, time box, out-of-memory retry),
 `os1/label.py` (teacher temperature, labelling, hard-negative filter), `os1/tasks.py` (question families).
@@ -334,7 +343,7 @@ os1/
 sysonebench/         benchmark: schema, datasets, backends, metrics, report, CLI
 notebooks/           Kaggle notebooks, one per phase
 scripts/             data audits and the release packager
-model_cards/         Hugging Face model cards for OS1-3B and OS1 v1
+model_cards/         Hugging Face model cards for OS1 v1, OS1-3B and OS1-7B
 examples/            runnable SDK and guardrail demo
 calib/               calibration files and policy examples
 tests/               120 offline tests (tiny models, no downloads)
@@ -370,10 +379,12 @@ Measured, not assumed — details in the project plan.
 - [x] OS1 v0 and v1: proper-scoring training, teacher distillation (Phases 1–2)
 - [x] OS1-3B, gold held-out evaluation, per-answer act rules (Phase 3 / 3b, Phase 4)
 - [x] Python SDK, tool-call guardrail, LangChain integration
-- [ ] Next training run: per-question-type teacher softening, scale extremes, cleaned MCP data with real tool-poisoning examples
-- [ ] Human-labelled check sets for generated question types; 200–300 more safe tool calls
+- [x] OS1-7B: 4-bit QLoRA, per-type softening, rubric-anchored teacher labels, cleaned MCP split, abstain (Phase 5)
+- [x] Human-labelled check sets (`python -m os1.checkset`)
 - [x] Model cards (`model_cards/`) and a release packager (`scripts/package_release.py`)
-- [ ] Published adapter weights on the Hugging Face Hub
+- [x] Published adapter weights on the Hugging Face Hub (saxonx/os1-v1, saxonx/os1-3b, saxonx/os1-7b)
+- [ ] Real tool-poisoning examples; 200–300 more safe tool calls
+- [ ] Shared state encoding with light question heads (the speed target: 60 ms at 10 questions)
 - [ ] Head-to-head comparison with Jev on the same benchmark
 
 ---
@@ -388,6 +399,7 @@ The code in this repository is licensed under the [Apache License 2.0](LICENSE);
 | --- | --- | --- | --- |
 | OS1 v0 / v1 (1.5B) | Qwen2.5-1.5B-Instruct | Apache-2.0 | yes |
 | OS1-3B | Qwen2.5-3B-Instruct | Qwen Research License | **no** (research and evaluation only) |
+| OS1-7B | Qwen2.5-7B-Instruct | Apache-2.0 | yes |
 | Teacher (labelling only) | Qwen2.5-7B-Instruct | Apache-2.0 | yes |
 
 For a commercially usable model at this size, train OS1 on a base released under Apache-2.0

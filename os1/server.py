@@ -147,6 +147,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--adapter", default=None)
     p.add_argument("--calibration", default=None, help="file from `sysonebench fit-calibration`")
     p.add_argument("--dtype", default="auto")
+    p.add_argument("--quantize", default=None,
+                   help="hf/os1: '4bit' loads the base in 4-bit NF4 (needed for OS1-7B, trained that way; CUDA only)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--api-key", default=None, help="require 'Authorization: Bearer <key>'")
@@ -157,6 +159,10 @@ def main(argv: list[str] | None = None) -> None:
     kw: dict[str, Any] = {"dtype": a.dtype}
     if a.backend == "os1":
         kw["adapter"] = a.adapter
+    if a.quantize:
+        if a.backend == "gguf":
+            raise SystemExit("--quantize applies to the hf and os1 backends; a .gguf file is already quantised")
+        kw["quantize"] = a.quantize
     if a.backend == "gguf":
         kw = {"tokenizer": a.tokenizer, "n_ctx": a.n_ctx, "n_threads": a.threads}
     engine = DecisionEngine.load(a.backend, a.model, **kw)
