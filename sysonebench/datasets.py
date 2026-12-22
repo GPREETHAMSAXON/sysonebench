@@ -246,11 +246,24 @@ def convert_rows(spec: Spec, rows: list[dict[str, Any]], names: list[str], start
     return items
 
 
-def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "eval") -> Path:
+def pick_rows(n_rows: int, n: int, seed: int = 0, legacy_sampling: bool = False) -> list[int]:
+    """Row indices to try, in order (2n of them: some rows, e.g. unlabeled ones, get dropped)."""
+    idx = list(range(n_rows))
+    random.Random(seed).shuffle(idx)
+    picked = idx[: n * 2]
+    return sorted(picked) if legacy_sampling else picked
+
+
+def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "eval",
+          legacy_sampling: bool = False) -> Path:
     """Download one dataset, sample ``n`` rows reproducibly, write ``<out_dir>/<name>.jsonl``.
 
     split="eval" uses the benchmark split (validation/test); split="train" uses the
     dataset's train split, which never overlaps the benchmark items.
+
+    Rows are taken in shuffled order, so the sample covers the whole split. ``legacy_sampling``
+    reproduces the pre-Dec-15 samples, which sorted the shuffled indices before taking the first
+    ``n``: on splits stored grouped by label (banking77's test split) that kept only a few labels.
     """
     try:
         from datasets import load_dataset
@@ -261,9 +274,7 @@ def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "e
     hf_split = spec.split if split == "eval" else "train"
     ds = load_dataset(spec.hf_id, spec.config, split=hf_split)
     names = label_names(spec, ds.features)
-    idx = list(range(len(ds)))
-    random.Random(seed).shuffle(idx)
-    picked = sorted(idx[: n * 2])  # oversample: some rows (e.g. unlabeled) get dropped
+    picked = pick_rows(len(ds), n, seed, legacy_sampling)
     rows = [dict(ds[i], _row=i) for i in picked]
     if name == "msmarco":  # clean negatives (msmarco_hard keeps the same-query candidates instead): the selected passage of another query
         def answer_passage(r):

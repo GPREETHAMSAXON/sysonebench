@@ -64,21 +64,24 @@ def rerun(preds: dict[str, dict[str, dict]], sample_ids: dict[str, set[str]], su
     report.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for ds in sorted(sample_ids):
         have = preds.get(ds, {})
-        rest = [p for i, p in have.items() if i not in sample_ids[ds]]
-        if len(rest) < min_fit:
-            report.append(f"| {ds} | {len(rest)} | skipped: fewer than {min_fit} other items to fit on | | | | | |")
+        if len(have) < min_fit:
+            report.append(f"| {ds} | {len(have)} | skipped: fewer than {min_fit} items to fit on | | | | | |")
             continue
-        X = np.array([p["probs"] for p in rest], dtype=float)
-        y = np.array([p["label"] for p in rest])
-        cal = fit_calibrator(X, y)
-        for iid in sorted(sample_ids[ds]):
-            if iid in have:
-                p = dict(have[iid])
-                p["probs"] = cal.apply(p["probs"])
-                p["model"] = p["model"] + suffix
-                rows.append(p)
-        allp = np.array([p["probs"] for p in have.values()], dtype=float)
-        ally = np.array([p["label"] for p in have.values()])
+        ids = list(have)
+        allp = np.array([have[i]["probs"] for i in ids], dtype=float)
+        ally = np.array([have[i]["label"] for i in ids])
+        rest = [k for k, i in enumerate(ids) if i not in sample_ids[ds]]
+        if len(rest) >= min_fit:  # small sample: fit once on everything outside it
+            cal = fit_calibrator(allp[rest], ally[rest])
+            calibrated = {i: cal.apply(have[i]["probs"]) for i in sample_ids[ds] if i in have}
+        else:  # the sample is most of the set: 5-fold cross-fit, each item calibrated without seeing it
+            cf = crossfit(allp, ally)
+            calibrated = {i: cf[k].tolist() for k, i in enumerate(ids) if i in sample_ids[ds]}
+        for iid in sorted(calibrated):
+            p = dict(have[iid])
+            p["probs"] = calibrated[iid]
+            p["model"] = p["model"] + suffix
+            rows.append(p)
         a0, e0, b0 = _stats(allp, ally)
         a1, e1, b1 = _stats(crossfit(allp, ally), ally)
         report.append(f"| {ds} | {len(ally)} | {a0:.3f} | {a1:.3f} | {e0:.3f} | {e1:.3f} | {b0:.3f} | {b1:.3f} |")
@@ -88,14 +91,14 @@ def rerun(preds: dict[str, dict[str, dict]], sample_ids: dict[str, set[str]], su
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--preds", nargs="+", required=True, help="OS1 prediction .jsonl files or globs")
-    ap.add_argument("--sample", required=True, help="the Jev predictions file: its items are the sample")
+    ap.add_argument("--sample", required=True, help="predictions or items file whose items are the sample")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     sample: dict[str, set[str]] = {}
     for line in open(a.sample, encoding="utf-8"):
         if line.strip():
-            p = json.loads(line)
-            sample.setdefault(p["dataset"], set()).add(p["item_id"])
+            p = json.loads(line)  # a predictions file (item_id) or an items file (id)
+            sample.setdefault(p["dataset"], set()).add(p.get("item_id") or p["id"])
     rows, report = rerun(load_preds(a.preds), sample)
     print("Calibration on all shared items, 5-fold cross-fitted (each item calibrated without seeing it):\n")
     print("\n".join(report))

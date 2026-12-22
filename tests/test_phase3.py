@@ -66,7 +66,7 @@ def test_msmarco_hard_uses_same_query_candidates():
 def test_build_skip_errors(monkeypatch, tmp_path, capsys):
     import sysonebench.cli as cli
 
-    def fake_build(name, n, out, seed=0, split="eval"):
+    def fake_build(name, n, out, seed=0, split="eval", legacy_sampling=False):
         if name == "trec":
             raise ConnectionError("hub down")
         p = tmp_path / f"{name}.jsonl"
@@ -223,3 +223,13 @@ def test_out_of_memory_item_is_retried_with_fewer_options(tiny_model_dir, tmp_pa
     h = json.loads((tmp_path / "run2" / "history.json").read_text())
     assert h["skipped_out_of_memory"] == 8 and h["retried_out_of_memory"] == 0
     assert {r["dataset"] for r in h["out_of_memory_items"]} == {"toy"} and h["out_of_memory_items"][0]["options"] == 3
+
+
+def test_sampling_covers_label_sorted_splits():
+    from sysonebench.datasets import pick_rows
+
+    labels = [r // 40 for r in range(3080)]  # 77 labels, stored grouped like banking77's test split
+    new = {labels[i] for i in pick_rows(3080, 1000)[:400]}
+    old = {labels[i] for i in pick_rows(3080, 1000, legacy_sampling=True)[:400]}
+    assert len(new) >= 70 and len(old) <= 20
+    assert pick_rows(3080, 1000) == pick_rows(3080, 1000)  # still reproducible

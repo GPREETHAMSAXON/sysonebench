@@ -45,18 +45,32 @@ def _names(arg: str, data_dir: str | None = None) -> list[str]:
     return names
 
 
+def coverage(path) -> str:
+    """How many of the possible answers the sample's gold labels cover."""
+    from collections import Counter
+
+    items = load_items(path)
+    if not items:
+        return "0 items"
+    k = max(len(it.question.options or [0, 1]) for it in items)
+    c = Counter(it.label for it in items)
+    top = c.most_common(1)[0][1] / len(items)
+    return f"{len(items)} items, {len(c)}/{k} answers present, most common {top:.0%}"
+
+
 def cmd_build(a: argparse.Namespace) -> None:
     failed = []
     for name in _names(a.datasets):
         try:
-            path = build(name, a.n, a.out, seed=a.seed, split=a.split)
+            path = build(name, a.n, a.out, seed=a.seed, split=a.split,
+                         legacy_sampling=getattr(a, "legacy_sampling", False))
         except Exception as e:  # noqa: BLE001 - one unreachable Hub dataset must not stop the others
             if not a.skip_errors:
                 raise
             failed.append(name)
             print(f"FAILED {name}: {type(e).__name__}: {e}", file=sys.stderr)
             continue
-        print(f"wrote {path}")
+        print(f"wrote {path}  ({coverage(path)})")
     if failed:
         print(f"skipped {len(failed)} dataset(s) that failed to build: {', '.join(failed)}", file=sys.stderr)
 
@@ -95,6 +109,8 @@ def cmd_run(a: argparse.Namespace) -> None:
         total += run(backend, items, a.out, repeats=a.repeats, concurrency=a.concurrency, progress=prog)
         print(file=sys.stderr)
     print(f"{total} predictions appended to {a.out}")
+    if getattr(backend, "cost_usd", 0):
+        print(f"gateway cost of this run: ${backend.cost_usd:.6f}")
 
 
 def cmd_report(a: argparse.Namespace) -> None:
@@ -188,6 +204,8 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--skip-errors", action="store_true", help="report a dataset that fails to download and go on")
     b.add_argument("--split", default="eval", choices=["eval", "train"],
                    help="eval = benchmark items; train = the dataset's train split (for training OS1)")
+    b.add_argument("--legacy-sampling", action="store_true",
+                   help="reproduce the samples built before Dec 15 (label-skewed on some datasets)")
     b.set_defaults(fn=cmd_build)
 
     r = sub.add_parser("run", help="run one backend over datasets")

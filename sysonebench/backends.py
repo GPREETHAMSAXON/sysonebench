@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -49,7 +51,12 @@ def _raw(r: httpx.Response) -> dict[str, Any]:
         body: Any = r.json()
     except ValueError:
         body = r.text[:2000]
-    return {"status": r.status_code, "body": body}
+    keep = {k: v for k, v in r.headers.items() if k.lower() in ("retry-after", "x-ratelimit-limit",
+                                                                "x-ratelimit-remaining", "x-ratelimit-reset")}
+    out = {"status": r.status_code, "body": body}
+    if keep:
+        out["headers"] = keep
+    return out
 
 
 def _tok_key(token: str) -> str:
@@ -278,8 +285,9 @@ class OutOfCredits(RuntimeError):
 
 
 class JevBackend:
-    """Jev through a /v1/systemone endpoint: TypeSafe's own API (default) or a compatible one such as
-    jev-ai.pro (``--base-url https://jev-ai.pro/api``).
+    """Jev through a /v1/systemone endpoint: TypeSafe's own API (default) or a compatible one: Vercel AI
+    Gateway's TypeSafe-compatible API (``--base-url https://ai-gateway.vercel.sh/typesafe --model typesafe-ai/jev``,
+    key from AI_GATEWAY_API_KEY, cost summed in ``cost_usd``) or jev-ai.pro (``--base-url https://jev-ai.pro/api``).
 
     Answer formats (jev-ai.pro docs, Dec 2026): noul -> {"noul": P(yes)}; choice -> {"choice", "confidence",
     "probabilities": {label: p}}; score -> {"score", "confidence", "legend": {"0": label, ...},
@@ -297,10 +305,14 @@ class JevBackend:
         # base_url lets the same client test any Jev-compatible server, e.g. jev-ai.pro or a local OS1 server.
         self.base = base_url.rstrip("/") if base_url else None
         self.url = url or (self.base + "/v1/systemone" if self.base else self.URL)
-        key = api_key or os.environ.get("JEV_AI_API_KEY") or os.environ.get("TYPESAFE_API_KEY", "")
+        self.gateway = "ai-gateway.vercel.sh" in self.url
+        envs = (("AI_GATEWAY_API_KEY",) if self.gateway else ("JEV_AI_API_KEY", "TYPESAFE_API_KEY"))
+        key = api_key or next((os.environ[e] for e in envs if os.environ.get(e)), "")
         self.client = client or httpx.Client(timeout=timeout)
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.out_of_credits = False
+        self.cost_usd = 0.0  # summed from Vercel AI Gateway's provider_metadata.gateway.cost
+        self._cost_lock = threading.Lock()
 
     def request_body(self, item: Item) -> dict[str, Any]:
         q = item.question
@@ -336,16 +348,49 @@ class JevBackend:
             return [1.0 if i == int(val) else 0.0 for i in range(len(opts))], True
         raise ValueError(f"cannot parse Jev answer: {ans!r}")
 
+    retries = 5
+    backoff_s = 2.0
+
+    def _post_with_backoff(self, body: dict[str, Any]) -> httpx.Response:
+        """Retry rate limits (429) and provider hiccups (502/503/504), honouring Retry-After."""
+        for attempt in range(self.retries + 1):
+            r = self.client.post(self.url, json=body, headers=self.headers)
+            if r.status_code not in (429, 502, 503, 504) or attempt == self.retries:
+                return r
+            try:
+                wait = float(r.headers.get("retry-after", ""))
+            except ValueError:
+                wait = self.backoff_s * 2 ** attempt
+            time.sleep(min(max(wait, 0.0), 60.0))
+        return r
+
     def predict(self, item: Item) -> tuple[list[float], bool]:
         if self.out_of_credits:  # stop spending time once the balance is gone (402 calls are not charged)
             raise OutOfCredits("Jev balance exhausted earlier in this run")
-        r = self.client.post(self.url, json=self.request_body(item), headers=self.headers)
+        r = self._post_with_backoff(self.request_body(item))
         self.last_response = _raw(r)
-        if r.status_code == 402:
+        if r.status_code == 402 or (400 <= r.status_code < 500 and _says_no_credit(r)):
             self.out_of_credits = True
-            raise OutOfCredits("Jev returned 402: insufficient balance (call not charged)")
+            raise OutOfCredits(f"Jev returned {r.status_code}: insufficient balance or credits")
         r.raise_for_status()
-        return self.parse(item.question, r.json()["answers"]["q"])
+        body = r.json()
+        try:
+            c = float(body["provider_metadata"]["gateway"]["cost"])
+            with self._cost_lock:
+                self.cost_usd += c
+        except (KeyError, TypeError, ValueError):
+            pass
+        return self.parse(item.question, body["answers"]["q"])
+
+
+def _says_no_credit(r: httpx.Response) -> bool:
+    """Vercel AI Gateway reports missing credits in its own error shape: {"error": {"message", "type"}}."""
+    try:
+        err = r.json().get("error") or {}
+    except (ValueError, AttributeError):
+        return False
+    text = f"{err.get('type', '')} {err.get('message', '')}".lower() if isinstance(err, dict) else ""
+    return any(w in text for w in ("credit", "insufficient", "balance", "funds"))
 
 
 BACKENDS = {

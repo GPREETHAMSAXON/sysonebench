@@ -30,9 +30,17 @@ def load(patterns: list[str]) -> dict[tuple[str, str], dict[str, dict]]:
                     continue
                 p = json.loads(line)
                 if p.get("probs") and not p.get("error") and p.get("run", 0) == 0:
-                    key = (f"{p['backend']}:{p['model']}" if p["backend"] == "jev" else p["model"], p["dataset"])
+                    key = (label(p), p["dataset"])
                     out[key].setdefault(p["item_id"], p)
     return out
+
+
+def label(p: dict) -> str:
+    """Model label: TypeSafe-API models are jev:<model>; gateway models with a vendor prefix
+    (baseten/elephant-1, typesafe-ai/jev) are gateway:<model>; others keep their own name."""
+    if p["backend"] == "jev":
+        return f"gateway:{p['model']}" if "/" in p["model"] else f"jev:{p['model']}"
+    return p["model"]
 
 
 def boot_ci(diff: np.ndarray, n: int = 2000, seed: int = 0) -> tuple[float, float]:
@@ -44,6 +52,9 @@ def boot_ci(diff: np.ndarray, n: int = 2000, seed: int = 0) -> tuple[float, floa
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("paths", nargs="+")
+    ap.add_argument("--min-coverage", type=float, default=0.95,
+                    help="leave out, per dataset, a model that answered fewer than this share of the usual number "
+                         "of items (e.g. it errored on long texts), so it does not shrink everyone's shared set")
     ap.add_argument("--reference", default=None, help="model to compare the others against, e.g. jev:jev-1.14.0")
     a = ap.parse_args(argv)
     data = load(a.paths)
@@ -53,12 +64,19 @@ def main(argv: list[str] | None = None) -> None:
     print(f"models: {models}\nreference: {ref}\n")
     print("| Dataset | n (shared) | Model | Acc | ECE | Brier | Acc vs reference (95% CI) |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
+    dropped: list[str] = []
     pooled: dict[str, list] = {}
     pooled_conf: dict[str, list] = {}
     for d in datasets:
         have = [m for m in models if (m, d) in data]
+        base = float(np.median([len(data[(m, d)]) for m in have])) if have else 0
+        low = [m for m in have if m != ref and len(data[(m, d)]) < a.min_coverage * base]
+        if low:
+            dropped.append(f"{d}: " + ", ".join(f"{m} ({len(data[(m, d)])} answers)" for m in low))
+            have = [m for m in have if m not in low]
         if ref not in have or len(have) < 2:
             continue
+        have = [ref] + [m for m in have if m != ref]  # reference first: the others are measured against it
         ids = set.intersection(*(set(data[(m, d)]) for m in have))
         if not ids:
             continue
@@ -96,6 +114,8 @@ def main(argv: list[str] | None = None) -> None:
                 vs = f"{(c - r).mean():+.3f} ({lo:+.3f} to {hi:+.3f})"
                 wl = f"{int(((c == 1) & (r == 0)).sum())} / {int(((c == 0) & (r == 1)).sum())}"
             print(f"| {m} | {len(c)} | {c.mean():.3f} | {M.ece(pooled_conf[m], c):.3f} | {vs} | {wl} |")
+    if dropped:
+        print("\nLeft out for answering too few items (not counted in the pooled row): " + "; ".join(dropped))
     print("\nA 95% interval that includes 0 means the sample cannot tell the two models apart.")
 
 
