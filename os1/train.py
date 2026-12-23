@@ -73,16 +73,36 @@ class TrainConfig:
     max_minutes: float = 0.0  # 0 = no time limit
     retry_oom: bool = True  # retry an out-of-memory item with half the options, then with a detached prompt
     detach_prefix_tokens: int = 0  # prompts longer than this run without gradients from the start (0 = only on OOM)
+    init_adapter: str | None = None  # continue training this adapter (folder or Hub id) instead of a fresh LoRA
+    hard_options: float = 0.0  # share of sampled wrong options picked by word overlap with the right one
     device: str | None = None
 
 
 # ---------- pieces that are unit-tested ----------
 
-def sample_options(n: int, gold: int, k: int, rng: random.Random) -> tuple[list[int], int]:
-    """All options if n <= k, else the gold option plus k-1 random others. Returns (indices, gold position)."""
+def _words(t: str) -> set[str]:
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in t).split() if len(w) > 2}
+
+
+def sample_options(n: int, gold: int, k: int, rng: random.Random, names: list[str] | None = None,
+                   hard: float = 0.0) -> tuple[list[int], int]:
+    """All options if n <= k, else the gold option plus k-1 others. Returns (indices, gold position).
+
+    With ``names`` and ``hard`` > 0, that share of the others are the options whose names share the most
+    words with the right one (card arrival -> card delivery estimate), so a 77-way set trains on the
+    near neighbours it confuses, not only on easy random ones. The rest are random."""
     if n <= k:
         return list(range(n)), gold
-    others = rng.sample([i for i in range(n) if i != gold], k - 1)
+    pool = [i for i in range(n) if i != gold]
+    n_hard = int(round((k - 1) * hard)) if names and hard > 0 else 0
+    chosen: list[int] = []
+    if n_hard:
+        g = _words(names[gold])
+        scored = [(len(g & _words(names[i])) / max(1, len(g | _words(names[i]))), rng.random(), i) for i in pool]
+        near = [i for sim, _, i in sorted(scored, reverse=True) if sim > 0][:n_hard]
+        chosen = near
+    rest = [i for i in pool if i not in set(chosen)]
+    others = chosen + rng.sample(rest, k - 1 - len(chosen))
     idxs = others + [gold]
     rng.shuffle(idxs)
     return idxs, idxs.index(gold)
@@ -283,8 +303,13 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         raise ValueError(f"unknown quantize={cfg.quantize!r}; use '4bit'")
     else:
         lm = AutoModelForCausalLM.from_pretrained(cfg.base, dtype=getattr(torch, cfg.dtype)).to(device)
-    model = get_peft_model(lm, LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
-                                          target_modules="all-linear", task_type="CAUSAL_LM"))
+    if cfg.init_adapter:  # continue an existing adapter (OS1-7B v3 starts from the published OS1-7B)
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(lm, cfg.init_adapter, is_trainable=True)
+    else:
+        model = get_peft_model(lm, LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
+                                              target_modules="all-linear", task_type="CAUSAL_LM"))
     trainable = [p for p in model.parameters() if p.requires_grad]
     for p in trainable:  # LoRA weights always train in float32, whatever the base dtype
         p.data = p.data.float()
@@ -343,7 +368,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             stats["detached"] += 1
         halved = False
         while True:
-            idxs, gold_pos = sample_options(len(answers), item.label, k, rng)
+            idxs, gold_pos = sample_options(len(answers), item.label, k, rng,
+                                            names=item.question.options, hard=cfg.hard_options)
             conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
             target = [soft[i] for i in idxs] if soft else None
             if target is not None and sum(target) <= 0:
@@ -473,7 +499,7 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("max_per_dataset", "max_options", "max_prompt_tokens", "accum", "lora_r", "lora_alpha",
                  "seed", "log_every", "save_every"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(d, name))
-    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes"):
+    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes", "hard_options"):
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype,
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
@@ -482,6 +508,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--quantize", default=None, help="'4bit' for QLoRA (Phase 5: 7B on a T4; GPU only)")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
+    p.add_argument("--init-adapter", default=None, help="continue this adapter (folder or Hub id, e.g. saxonx/os1-7b)")
     p.add_argument("--no-retry-oom", dest="retry_oom", action="store_false",
                    help="skip out-of-memory items at once instead of retrying with fewer options")
     a = p.parse_args(argv)
