@@ -21,6 +21,8 @@ datasets:
   - fancyzhx/ag_news
   - clinc/clinc_oos
   - microsoft/ms_marco
+  - PolyAI/banking77
+  - CogComp/trec
 ---
 
 # OS1-7B — the accuracy-first, calibrated System One decision model
@@ -40,6 +42,39 @@ against about 40 ms): use OS1 v1 for high-volume guardrails and OS1-7B where acc
   (QLoRA), read out by option likelihood
 - **Language:** English
 - **Bundled files:** the adapter, and `calibration.json` (per-question calibrators and act rules)
+
+## What's new in v3 (December 2026)
+
+v3 continues the v2 adapter on the **real labels** of banking77, TREC and CLINC150 training splits (now sampled
+to cover every label), with half of the wrong options shown in training chosen as the nearest names to the
+right one, and replay of its earlier MCP, abstain and core data. v2 stays available as the `v2` tag of this repo.
+
+**v2 → v3 on the same items** (SysOneBench v1.0 samples, 400 per set, before calibration):
+
+| Dataset | v2 | **v3** |
+| --- | --- | --- |
+| Banking77 (77 intents; now trained on) | 0.645 | **0.743** |
+| TREC question type (now trained on) | 0.858 | **0.968** |
+| CLINC150 (151 intents) | 0.670 | **0.770** |
+| DBpedia-14 (held out) | 0.960 | **0.975** |
+| TweetEval offensive (held out) | 0.738 | **0.780** |
+| Emotion (held out) | 0.573 | 0.562 |
+| SST-5 (held out) | 0.542 | 0.537 |
+| BoolQ / MNLI / AG News | 0.882 / 0.902 / 0.897 | 0.875 / 0.882 / 0.910 |
+| MCP unsafe? (block/allow) | 0.969 | 0.969 |
+| Abstain AUROC, CLINC150 / DBpedia | 0.976 / 0.952 | 0.976 / 0.966 |
+
+Agreement with people on the four check sets is the same or better (complexity +0.02, register +0.04).
+
+**Against 16 commercial decision models** ([SysOneBench v1.0](https://github.com/GPREETHAMSAXON/sysonebench),
+1,192 shared public items over six datasets, every model calibrated the same way): OS1-7B v3 scores **0.764**
+pooled, statistically level with Microsoft Decision-1.1 (0.780), Baseten Elephant-1 (0.781), Perplexity
+Decider Flash v1.2 (0.784) and Baseten Joey-1 (0.742), and 2.9–5.3 points behind the other twelve (best:
+Liquid d1.2-ultra, 0.817). It has the best TREC score of all (it trained on TREC's train split) and still
+trails every commercial model on Banking77 by 8–20 points. v2 scored 0.718.
+
+The v2 tables below were measured before a sampling fix: their Banking77, CLINC150 and DBpedia samples
+covered only part of each label set, so compare those rows with care.
 
 ## How it works
 
@@ -90,7 +125,7 @@ are included in the package.
 human review, languages other than English, latency-critical paths, CPU-only deployment, and the graded
 **damage** question (see Limitations).
 
-## Evaluation
+## Evaluation (v2)
 
 400 items per dataset (262 for MCP, 242 for MS MARCO hard negatives), one run, NVIDIA T4. "Untrained 7B" is
 Qwen2.5-7B-Instruct with the same readout and no adapter; it is also the teacher that labelled part of the
@@ -157,6 +192,11 @@ have the right option removed from the list; clinc150 uses its real out-of-scope
 
 ## Training
 
+**v3:** continued from the v2 adapter on 11,862 items (240-minute time box, two T4s): Banking77, TREC and
+CLINC150 training splits (3,000 each, every label covered), BoolQ, MNLI and AG News (1,000 each), MCP safety
+data and abstain items replayed; learning rate 1e-4; half of the sampled wrong options picked by word
+overlap with the right one. Everything below describes v2, which v3 builds on.
+
 - **Base:** Qwen2.5-7B-Instruct in 4-bit NF4 (bitsandbytes), fp16 compute, LoRA r=16, α=32, dropout 0.05,
   all linear layers, LoRA weights in fp32 (QLoRA). Two T4 GPUs, data parallel (gradients averaged each step).
 - **Objective:** cross-entropy + Brier score (a proper scoring rule) over up to 8 sampled options per question;
@@ -183,7 +223,8 @@ have the right option removed from the list; clinc150 uses its real out-of-scope
   guardrail's yes/no question and the attack type instead.
 - **Register** is a held-out question family and agrees with people less often than the teacher does.
 - **Formality** rarely uses "very formal"; on 50 human-labelled texts it never did.
-- **Abstain** misses the 0.90 target on banking77 (0.876) and is untested on other domains.
+- **Abstain** is measured on CLINC150 and DBpedia only; v3 trained on banking77, so it is no longer an abstain test set.
+- **Banking77** is still 8–20 points behind commercial decision models, even after training on it.
 - **Agreement with people** rests on one annotator and 50 states per question.
 - **MCP data quality.** The MCP data is largely synthetic; detection of real-world tool poisoning is unproven.
 - **English only**; inputs over 1,536 tokens are untested.
