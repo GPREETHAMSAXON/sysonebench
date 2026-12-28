@@ -14,6 +14,7 @@ Every backend returns ``(probs, approx)``; errors are raised and recorded by the
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import threading
@@ -23,7 +24,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from .prompts import SYSTEM, letter_prompt, text_prompt
+from .prompts import SYSTEM, letter_prompt, readout_prompt, text_prompt
 from .schema import Item, Question, normalize
 
 
@@ -174,8 +175,10 @@ class HFLocalBackend:
     def _prefix_ids(self, prompt: str) -> list[int]:
         return chat_prefix_ids(self.tok, prompt)
 
+    readout = "text"  # "letters": single-token answers for up to 26 options (OS1 fast adapters)
+
     def predict(self, item: Item) -> tuple[list[float], bool]:
-        prompt, answers = text_prompt(item)
+        prompt, answers = readout_prompt(item, self.readout)
         prefix = self._prefix_ids(prompt)
         conts = [self.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
         if self.prefix_cache:
@@ -533,7 +536,7 @@ class OS1Backend(HFLocalBackend):
 
     name = "os1"
 
-    def __init__(self, model: str, adapter: str | None = None, **kwargs: Any) -> None:
+    def __init__(self, model: str, adapter: str | None = None, readout: str | None = None, **kwargs: Any) -> None:
         if not adapter:
             raise ValueError("os1 backend needs --adapter (the folder saved by os1.train)")
         super().__init__(model, **kwargs)
@@ -550,6 +553,21 @@ class OS1Backend(HFLocalBackend):
         self.lm = (peft_model if kwargs.get("quantize") else peft_model.merge_and_unload()).eval()
         p = Path(adapter)
         self.model = f"os1:{p.parent.name if p.name == 'adapter' else p.name}"
+        self.readout = readout or _adapter_readout(adapter)
+
+
+def _adapter_readout(adapter: str) -> str:
+    """The readout an adapter was trained for, from the os1.json that os1.train writes beside it
+    (a local folder or a Hub repo); "text" when there is none (every adapter before OS1 fast)."""
+    p = Path(adapter) / "os1.json"
+    try:
+        if not p.exists():
+            from huggingface_hub import hf_hub_download
+
+            p = Path(hf_hub_download(adapter, "os1.json"))
+        return json.loads(p.read_text()).get("readout", "text")
+    except Exception:  # no file, offline, or not a Hub id
+        return "text"
 
 
 BACKENDS["os1"] = OS1Backend

@@ -99,7 +99,12 @@ def main(argv: list[str] | None = None) -> None:
         if line.strip():
             p = json.loads(line)  # a predictions file (item_id) or an items file (id)
             sample.setdefault(p["dataset"], set()).add(p.get("item_id") or p["id"])
-    rows, report = rerun(load_preds(a.preds), sample)
+    if not any(glob.glob(pat) for pat in a.preds):
+        raise SystemExit(f"no prediction file matches {a.preds}: check the path (dir /s /b *.jsonl finds it)")
+    preds = load_preds(a.preds)
+    if not any(i in preds.get(ds, {}) for ds, ids in sample.items() for i in ids):
+        raise SystemExit("the prediction files share no items with --sample: wrong file, or a different data build")
+    rows, report = rerun(preds, sample)
     print("Calibration on all shared items, 5-fold cross-fitted (each item calibrated without seeing it):\n")
     print("\n".join(report))
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)

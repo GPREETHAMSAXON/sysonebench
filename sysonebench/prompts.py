@@ -49,3 +49,13 @@ def text_prompt(item: Item) -> tuple[str, list[str]]:
     kind = "levels (lowest to highest)" if q.type == "score" else "options"
     lines = "\n".join(f"- {o}" for o in opts)
     return head + f"\n{kind.capitalize()}:\n{lines}\n\nAnswer with the exact text of one option.", list(opts)
+
+
+def readout_prompt(item: Item, readout: str = "text") -> tuple[str, list[str]]:
+    """The prompt for a model's readout. "letters": answers are single tokens (A, B, ... or Yes/No), so a
+    question needs no option continuations at all: the fast path (one pass over the question's own tokens).
+    It covers up to 26 options; more options, or readout "text", use the option-text prompt."""
+    n = len(item.question.options or ["No", "Yes"])
+    if readout == "letters" and n <= len(LETTERS):
+        return letter_prompt(item)
+    return text_prompt(item)

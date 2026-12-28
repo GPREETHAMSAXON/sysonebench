@@ -43,7 +43,9 @@ from pathlib import Path
 from typing import Any
 
 from sysonebench.backends import chat_prefix_ids
-from sysonebench.prompts import text_prompt
+from dataclasses import replace
+
+from sysonebench.prompts import letter_prompt, text_prompt
 from sysonebench.schema import Item, load_items
 
 
@@ -75,6 +77,8 @@ class TrainConfig:
     detach_prefix_tokens: int = 0  # prompts longer than this run without gradients from the start (0 = only on OOM)
     init_adapter: str | None = None  # continue training this adapter (folder or Hub id) instead of a fresh LoRA
     hard_options: float = 0.0  # share of sampled wrong options picked by word overlap with the right one
+    readout: str = "text"  # "text", "letters" or "mixed": letters train single-token answers (the fast path)
+    letters_frac: float = 0.7  # with readout "mixed", the share of items trained with letters
     device: str | None = None
 
 
@@ -357,7 +361,10 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         Out of memory -> retry with half the options -> retry with the prompt run without gradients
         (only its last token and the answer tokens get gradients) -> drop the item."""
         prompt, answers = text_prompt(item)
-        prefix = chat_prefix_ids(tok, prompt)
+        prefix = text_prefix = chat_prefix_ids(tok, prompt)
+        n_opts = len(item.question.options or ["No", "Yes"])
+        use_letters = cfg.readout in ("letters", "mixed") and n_opts <= 26 and \
+            (cfg.readout == "letters" or rng.random() < cfg.letters_frac)
         if len(prefix) > cfg.max_prompt_tokens:
             stats["skipped"] += 1
             return None
@@ -370,7 +377,16 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         while True:
             idxs, gold_pos = sample_options(len(answers), item.label, k, rng,
                                             names=item.question.options, hard=cfg.hard_options)
-            conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
+            if use_letters:  # the shown options get letters A.. in sampled order; answers are single tokens
+                q = item.question
+                sub = replace(item, question=replace(q, options=[q.options[i] for i in idxs]), label=gold_pos) \
+                    if q.options else item
+                lprompt, lans = letter_prompt(sub)
+                prefix = chat_prefix_ids(tok, lprompt)
+                conts = [tok(a, add_special_tokens=False)["input_ids"] for a in lans]
+            else:
+                prefix = text_prefix
+                conts = [tok(answers[i], add_special_tokens=False)["input_ids"] for i in idxs]
             target = [soft[i] for i in idxs] if soft else None
             if target is not None and sum(target) <= 0:
                 target = None
@@ -443,6 +459,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
     if main_proc:
         model.save_pretrained(out / "adapter")
         tok.save_pretrained(out / "adapter")
+        (out / "adapter" / "os1.json").write_text(json.dumps(  # tells the backend which readout to use
+            {"readout": "letters" if cfg.readout in ("letters", "mixed") else "text"}))
         (out / "history.json").write_text(json.dumps({
             "history": history, "items_trained": n_items * world, "items_planned": planned_items,
             "processes": world, "minutes": (time.perf_counter() - t0) / 60,
@@ -499,7 +517,8 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("max_per_dataset", "max_options", "max_prompt_tokens", "accum", "lora_r", "lora_alpha",
                  "seed", "log_every", "save_every"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(d, name))
-    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes", "hard_options"):
+    for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes", "hard_options",
+                 "letters_frac"):
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype,
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
@@ -508,6 +527,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--quantize", default=None, help="'4bit' for QLoRA (Phase 5: 7B on a T4; GPU only)")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
+    p.add_argument("--readout", default="text", choices=["text", "letters", "mixed"],
+                   help="letters/mixed: also train single-token answers (A, B, ... / Yes, No), the fast readout")
     p.add_argument("--init-adapter", default=None, help="continue this adapter (folder or Hub id, e.g. saxonx/os1-7b)")
     p.add_argument("--no-retry-oom", dest="retry_oom", action="store_false",
                    help="skip out-of-memory items at once instead of retrying with fewer options")

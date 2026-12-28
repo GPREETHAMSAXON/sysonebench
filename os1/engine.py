@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sysonebench.backends import GGUFBackend, HFLocalBackend, chat_prefix_ids, make_backend
-from sysonebench.prompts import text_prompt
+from sysonebench.prompts import readout_prompt
 from sysonebench.schema import Item, Question, load_items, normalize
 
 
@@ -92,7 +92,7 @@ class DecisionEngine:
         prefixes: dict[str, list[int]] = {}
         conts: dict[str, list[list[int]]] = {}
         for qid, q in questions.items():
-            prompt, answers = text_prompt(Item(qid, "engine", state, q, 0))
+            prompt, answers = readout_prompt(Item(qid, "engine", state, q, 0), getattr(be, "readout", "text"))
             prefixes[qid] = chat_prefix_ids(be.tok, prompt)
             conts[qid] = [be.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
         # Keep at least one own token per question, so each question gets its own last-position logits.
