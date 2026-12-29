@@ -24,7 +24,8 @@ from typing import Any, Protocol
 
 import httpx
 
-from .prompts import SYSTEM, letter_prompt, readout_prompt, text_prompt
+from .prompts import (SYSTEM, letter_prompt, qfirst_answer_ids, qfirst_fits, qfirst_parts, readout_prompt,
+                      text_prompt)
 from .schema import Item, Question, normalize
 
 
@@ -175,12 +176,17 @@ class HFLocalBackend:
     def _prefix_ids(self, prompt: str) -> list[int]:
         return chat_prefix_ids(self.tok, prompt)
 
-    readout = "text"  # "letters": single-token answers for up to 26 options (OS1 fast adapters)
+    readout = "text"  # "letters" / "qfirst": single-token answers for up to 26 options (OS1 fast adapters)
 
     def predict(self, item: Item) -> tuple[list[float], bool]:
-        prompt, answers = readout_prompt(item, self.readout)
-        prefix = self._prefix_ids(prompt)
-        conts = [self.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
+        if self.readout == "qfirst" and qfirst_fits(item.question):
+            pre, st, sufs = qfirst_parts(self.tok, [item.question], item.state)
+            prefix = pre + st + sufs[0]
+            conts = [[t] for t in qfirst_answer_ids(self.tok, item.question)]
+        else:
+            prompt, answers = readout_prompt(item, self.readout)
+            prefix = self._prefix_ids(prompt)
+            conts = [self.tok(a, add_special_tokens=False)["input_ids"] for a in answers]
         if self.prefix_cache:
             scores = self._scores_cached(prefix, conts)
         else:

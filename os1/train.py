@@ -45,8 +45,8 @@ from typing import Any
 from sysonebench.backends import chat_prefix_ids
 from dataclasses import replace
 
-from sysonebench.prompts import letter_prompt, text_prompt
-from sysonebench.schema import Item, load_items
+from sysonebench.prompts import (letter_prompt, qfirst_answer_ids, qfirst_fits, qfirst_parts, text_prompt)
+from sysonebench.schema import Item, Question, load_items
 
 
 @dataclass
@@ -78,7 +78,8 @@ class TrainConfig:
     init_adapter: str | None = None  # continue training this adapter (folder or Hub id) instead of a fresh LoRA
     hard_options: float = 0.0  # share of sampled wrong options picked by word overlap with the right one
     readout: str = "text"  # "text", "letters" or "mixed": letters train single-token answers (the fast path)
-    letters_frac: float = 0.7  # with readout "mixed", the share of items trained with letters
+    letters_frac: float = 0.7  # with readout "mixed" or "qfirst", the share of items trained in that format
+    qfirst_max_questions: int = 10  # questions-first: the item's question sits among up to this many
     device: str | None = None
 
 
@@ -324,6 +325,12 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
     model.train()
 
     items = load_training_items(cfg, verbose=main_proc)
+    seen_q: dict[str, Any] = {}
+    for it in items:  # distinct questions with few options: the other questions of a questions-first block
+        q = it.question
+        if qfirst_fits(q) and len(q.options or []) <= 12 and q.instructions not in seen_q:
+            seen_q[q.instructions] = q
+    qpool = list(seen_q.values()) or [Question("noul", "Is the state non-empty?")]
     n_global = int(len(items) * cfg.epochs)
     planned_items = n_global
     order = [items[i % len(items)] for i in range(n_global)]
@@ -365,6 +372,12 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         n_opts = len(item.question.options or ["No", "Yes"])
         use_letters = cfg.readout in ("letters", "mixed") and n_opts <= 26 and \
             (cfg.readout == "letters" or rng.random() < cfg.letters_frac)
+        use_qfirst = cfg.readout == "qfirst" and n_opts <= 26 and rng.random() < cfg.letters_frac
+        if use_qfirst:  # the item's question among others from the pool, at a random position
+            k = rng.randint(1, int(cfg.qfirst_max_questions))
+            own = item.question.instructions
+            others = [q for q in rng.sample(qpool, min(len(qpool), k + 3)) if q.instructions != own][: k - 1]
+            q_pos = rng.randint(0, len(others))
         if len(prefix) > cfg.max_prompt_tokens:
             stats["skipped"] += 1
             return None
@@ -377,7 +390,19 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         while True:
             idxs, gold_pos = sample_options(len(answers), item.label, k, rng,
                                             names=item.question.options, hard=cfg.hard_options)
-            if use_letters:  # the shown options get letters A.. in sampled order; answers are single tokens
+            if use_qfirst:
+                q = item.question
+                sub_q = replace(q, options=[q.options[i] for i in idxs]) if q.options else q
+                block = others[:q_pos] + [sub_q] + others[q_pos:]
+                while True:
+                    pre, st, sufs = qfirst_parts(tok, block, item.state)
+                    prefix = pre + st + sufs[block.index(sub_q)]
+                    if len(prefix) <= cfg.max_prompt_tokens or len(block) == 1:
+                        break
+                    drop = [b for b in block if b is not sub_q][-1]  # too long: drop the last other question
+                    block = [b for b in block if b is not drop]
+                conts = [[t] for t in qfirst_answer_ids(tok, sub_q)]
+            elif use_letters:  # the shown options get letters A.. in sampled order; answers are single tokens
                 q = item.question
                 sub = replace(item, question=replace(q, options=[q.options[i] for i in idxs]), label=gold_pos) \
                     if q.options else item
@@ -392,7 +417,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
                 target = None
             stage = "forward"
             try:
-                scores = option_scores(model, prefix, conts, device, pad_id, detach_prefix=detach)
+                long_q = use_qfirst and bool(cfg.detach_prefix_tokens) and len(prefix) > cfg.detach_prefix_tokens
+                scores = option_scores(model, prefix, conts, device, pad_id, detach_prefix=detach or long_q)
                 loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
                 if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
                     stats["nonfinite"] += 1
@@ -460,7 +486,7 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         model.save_pretrained(out / "adapter")
         tok.save_pretrained(out / "adapter")
         (out / "adapter" / "os1.json").write_text(json.dumps(  # tells the backend which readout to use
-            {"readout": "letters" if cfg.readout in ("letters", "mixed") else "text"}))
+            {"readout": {"letters": "letters", "mixed": "letters", "qfirst": "qfirst"}.get(cfg.readout, "text")}))
         (out / "history.json").write_text(json.dumps({
             "history": history, "items_trained": n_items * world, "items_planned": planned_items,
             "processes": world, "minutes": (time.perf_counter() - t0) / 60,
@@ -518,7 +544,7 @@ def main(argv: list[str] | None = None) -> None:
                  "seed", "log_every", "save_every"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(d, name))
     for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes", "hard_options",
-                 "letters_frac"):
+                 "letters_frac", "qfirst_max_questions"):
         p.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(d, name))
     p.add_argument("--dtype", default=d.dtype,
                    help="float32 (1.5B on T4), float16 (3B on T4; loss-scaled), or bfloat16 on Ampere+ GPUs")
@@ -527,7 +553,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--quantize", default=None, help="'4bit' for QLoRA (Phase 5: 7B on a T4; GPU only)")
     p.add_argument("--caps", default="", help="per-dataset item caps, e.g. tasks_train=8000,msmarco=2000")
     p.add_argument("--device", default=None)
-    p.add_argument("--readout", default="text", choices=["text", "letters", "mixed"],
+    p.add_argument("--readout", default="text", choices=["text", "letters", "mixed", "qfirst"],
                    help="letters/mixed: also train single-token answers (A, B, ... / Yes, No), the fast readout")
     p.add_argument("--init-adapter", default=None, help="continue this adapter (folder or Hub id, e.g. saxonx/os1-7b)")
     p.add_argument("--no-retry-oom", dest="retry_oom", action="store_false",

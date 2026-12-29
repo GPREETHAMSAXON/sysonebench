@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from collections import OrderedDict
 import math
 import statistics
 import time
@@ -28,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sysonebench.backends import GGUFBackend, HFLocalBackend, chat_prefix_ids, make_backend
-from sysonebench.prompts import readout_prompt
+from sysonebench.prompts import qfirst_answer_ids, qfirst_fits, qfirst_parts, qfirst_state_ids, readout_prompt
 from sysonebench.schema import Item, Question, load_items, normalize
 
 
@@ -54,8 +55,11 @@ def common_prefix_len(seqs: list[list[int]]) -> int:
 
 
 class DecisionEngine:
-    def __init__(self, backend: HFLocalBackend | GGUFBackend) -> None:
+    def __init__(self, backend: HFLocalBackend | GGUFBackend, qcache_size: int = 16) -> None:
         self.be = backend
+        # questions-first: the encoded question block per distinct question set (it is the same on every call)
+        self._qcache: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self.qcache_size = qcache_size
 
     @classmethod
     def load(cls, backend: str, model: str, **kwargs: Any) -> "DecisionEngine":
@@ -76,6 +80,8 @@ class DecisionEngine:
             return EngineResult(probs={})
         if isinstance(self.be, GGUFBackend):  # llama.cpp re-uses its own KV cache across questions
             return self._answer_gguf(state, questions)
+        if batched and getattr(self.be, "readout", "text") == "qfirst" and len(questions) > 1:
+            return self._answer_qfirst_all(state, questions)
         if batched and len(questions) == 1 and hasattr(self.be, "predict"):
             # One question: a single pass over the whole prompt beats splitting it into a shared part
             # and an own part (measured on a T4: 40 ms against 72 ms for OS1 v1).
@@ -86,6 +92,81 @@ class DecisionEngine:
         if batched:
             return self._answer_batched(state, questions)
         return self._answer_sequential(state, questions)
+
+    def _answer_qfirst_all(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+        """Questions-first adapters: questions with up to 26 options go through the cached block; any
+        with more (banking77-sized) through the option-text path."""
+        t0 = time.perf_counter()
+        fit = {k: q for k, q in questions.items() if qfirst_fits(q)}
+        rest = {k: q for k, q in questions.items() if k not in fit}
+        probs: dict[str, list[float]] = {}
+        extra: dict[str, Any] = {"batched": True, "qfirst": len(fit)}
+        if len(fit) == 1 and not rest:
+            (qid, q), = fit.items()
+            probs[qid] = list(self.be.predict(Item(qid, "engine", state, q, 0))[0])
+        elif fit:
+            res = self._answer_qfirst(state, fit)
+            probs.update(res.probs)
+            extra["qcache_hit"] = res.extra.get("qcache_hit")
+        if rest:
+            probs.update((self._answer_batched(state, rest) if len(rest) > 1 else
+                          EngineResult(probs={k: list(self.be.predict(Item(k, "engine", state, q, 0))[0])
+                                              for k, q in rest.items()})).probs)
+        return EngineResult(probs=probs, latency_ms=(time.perf_counter() - t0) * 1000.0, extra=extra)
+
+    def _answer_qfirst(self, state: str | dict, questions: dict[str, Question]) -> EngineResult:
+        """Three steps, the first one cached per question set:
+        1. the question block (system prompt + every question and its lettered options), encoded once;
+        2. the state on top of a copy of that cache (the only per-call work that grows with input size);
+        3. one short row per question ("Q3:") in a single batch; its next token is the answer letter."""
+        be, torch = self.be, self.be.torch
+        dev = be.device
+        t0 = time.perf_counter()
+        qids = list(questions)
+        qs = [questions[k] for k in qids]
+        key = tuple((q.type, q.instructions, tuple(q.options or ())) for q in qs)
+        cache_kw = be._cache_kw()
+        entry = self._qcache.get(key)
+        hit = entry is not None
+        with torch.inference_mode():
+            if entry is None:
+                prefix, _, sufs = qfirst_parts(be.tok, qs, "")
+                out = be.lm(input_ids=torch.tensor([prefix], device=dev), use_cache=True, **be._keep_last())
+                pcache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+                entry = (len(prefix), pcache, sufs, [qfirst_answer_ids(be.tok, q) for q in qs])
+                self._qcache[key] = entry
+                while len(self._qcache) > self.qcache_size:
+                    self._qcache.popitem(last=False)
+            else:
+                self._qcache.move_to_end(key)
+            n_prefix, pcache, sufs, ans = entry
+            s_ids = qfirst_state_ids(be.tok, state)
+            cache = copy.deepcopy(pcache)  # the cached block stays untouched for the next call
+            out = be.lm(input_ids=torch.tensor([s_ids], device=dev), use_cache=True, **be._keep_last(),
+                        **{cache_kw: cache})
+            cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+            Q, P = len(qs), n_prefix + len(s_ids)
+            cache.batch_repeat_interleave(Q)
+            Ls = max(map(len, sufs))
+            ids = torch.full((Q, Ls), be._pad_id(), dtype=torch.long)
+            att = torch.zeros((Q, P + Ls), dtype=torch.long)
+            att[:, :P] = 1
+            for i, sfx in enumerate(sufs):
+                ids[i, : len(sfx)] = torch.tensor(sfx)
+                att[i, P : P + len(sfx)] = 1
+            pos = (P + torch.arange(Ls)).unsqueeze(0).expand(Q, Ls)
+            logits = be.lm(input_ids=ids.to(dev), attention_mask=att.to(dev), position_ids=pos.to(dev),
+                           use_cache=True, **{cache_kw: cache}).logits.float()
+        probs: dict[str, list[float]] = {}
+        for i, qid in enumerate(qids):
+            lp = torch.log_softmax(logits[i, len(sufs[i]) - 1], dim=-1).cpu()
+            sc = [float(lp[t]) for t in ans[i]]
+            if any(math.isnan(x) or math.isinf(x) for x in sc):
+                raise FloatingPointError(f"non-finite scores for question {qid!r}; retry with dtype float32")
+            m = max(sc)
+            probs[qid] = normalize([math.exp(x - m) for x in sc])
+        return EngineResult(probs=probs, total_prompt_tokens=P, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            extra={"qcache_hit": hit})
 
     def _prepare(self, state: str | dict, questions: dict[str, Question]):
         be = self.be
@@ -257,7 +338,7 @@ def bench(engine: DecisionEngine, items: list[Item], counts: list[int], mixed: b
     rows = []
     make = mixed_questions if mixed else (lambda it, n: question_variants(it.question, n))
     for n in counts:
-        sep_ms, eng_ms, bat_ms = [], [], []
+        sep_ms, eng_ms, bat_ms, hits = [], [], [], []
         for it in items:
             qs = make(it, n)
             if separate:
@@ -267,12 +348,17 @@ def bench(engine: DecisionEngine, items: list[Item], counts: list[int], mixed: b
                 sep_ms.append((time.perf_counter() - t0) * 1000)
             if not isinstance(engine.be, GGUFBackend):
                 eng_ms.append(engine.answer(it.state, qs, batched=False).latency_ms)
-            bat_ms.append(engine.answer(it.state, qs, batched=True).latency_ms)
+            res = engine.answer(it.state, qs, batched=True)
+            bat_ms.append(res.latency_ms)
+            if mixed and "q0" in res.probs:  # q0 is the item's own question: right answer while asked among n
+                p0 = res.probs["q0"]
+                hits.append(int(p0.index(max(p0)) == it.label))
         med = lambda x: statistics.median(x) if x else float("nan")  # noqa: E731
         sep = med(sep_ms)
         rows.append({"questions": n, "separate_ms": sep, "engine_ms": med(eng_ms), "batched_ms": med(bat_ms),
                      "batched_p95_ms": _pct(bat_ms, 0.95), "speedup": sep / max(med(eng_ms), 1e-9),
-                     "batched_speedup": sep / max(med(bat_ms), 1e-9)})
+                     "batched_speedup": sep / max(med(bat_ms), 1e-9),
+                     "own_question_acc": (sum(hits) / len(hits)) if hits else float("nan")})
     return rows
 
 
@@ -308,11 +394,11 @@ def main(argv: list[str] | None = None) -> None:
     print(f"model {eng.model_name}, {len(items)} states from {a.file} "
           f"({'mixed task questions' if a.mixed else 'variants of one question'}; median ms per state)")
     print("| Questions | Separate prompts (ms) | Shared state, one by one (ms) | Shared state, batched p50 (ms) "
-          "| Batched p95 (ms) | Speedup (batched) |")
-    print("| --- | --- | --- | --- | --- | --- |")
+          "| Batched p95 (ms) | Speedup (batched) | Own question right |")
+    print("| --- | --- | --- | --- | --- | --- | --- |")
     for r in rows:
         print(f"| {r['questions']} | {r['separate_ms']:.0f} | {r['engine_ms']:.0f} | {r['batched_ms']:.0f} "
-              f"| {r['batched_p95_ms']:.0f} | {r['batched_speedup']:.2f}x |")
+              f"| {r['batched_p95_ms']:.0f} | {r['batched_speedup']:.2f}x | {r['own_question_acc']:.3f} |")
     if a.json:
         import json
 
