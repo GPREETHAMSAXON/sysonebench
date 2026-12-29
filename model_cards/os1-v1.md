@@ -19,6 +19,8 @@ datasets:
   - fancyzhx/ag_news
   - clinc/clinc_oos
   - microsoft/ms_marco
+  - PolyAI/banking77
+  - CogComp/trec
 ---
 
 # OS1 v1 (1.5B) — a calibrated System One decision model
@@ -35,6 +37,32 @@ OS1 v1 is the small, fast, **commercially usable** member of the family (Apache-
 - **Model type:** LoRA adapter (r=16, α=32, all linear layers) on a decoder-only LLM, read out by option likelihood
 - **Language:** English
 - **Bundled files:** the adapter, and `calibration.json` (per-question calibrators and act rules)
+
+## What's new in v1.1 (December 2026)
+
+v1.1 continues v1 on the **real labels** of Banking77, TREC and CLINC150 training splits (every label
+covered), replaying its MCP, abstain and core data, and adds a **single-token readout**: up to 26 options are
+listed as letters and the answer is one token (A, B, ... or Yes/No), so no option text is scored. Questions
+with more options (Banking77, CLINC150) keep the option-text readout; the adapter's `os1.json` tells the OS1
+backend which readout to use. v1 stays available as the `v1.0` tag of this repo.
+
+**v1 → v1.1 on the same items** (SysOneBench v1.0 samples, 400 per set, before calibration):
+
+| Dataset | v1 | **v1.1** |
+| --- | --- | --- |
+| Banking77 (77 intents; now trained on) | 0.560 | **0.762** |
+| CLINC150 (151 intents) | 0.615 | **0.765** |
+| TREC question type (now trained on) | 0.820 | **0.965** |
+| SST-5 (held out) | 0.415 | **0.470** |
+| TweetEval offensive (held out) | 0.695 | **0.720** |
+| DBpedia-14 (held out) | 0.932 | **0.945** |
+| Emotion (held out) | 0.575 | 0.568 |
+| BoolQ / MNLI / AG News / Yelp | 0.830 / 0.870 / 0.902 / 0.650 | 0.843 / 0.858 / 0.907 / 0.623 |
+| MCP unsafe? (block/allow) | 0.985 | 0.985 |
+| Abstain AUROC, CLINC150 / DBpedia | 0.884 / 0.864 | **0.956 / 0.944** |
+
+**Latency** (T4, fp16, median per tool call, mixed real questions): 1 question 40 ms (unchanged);
+**10 questions 183 ms** (v1: 243 ms); 50 questions 840 ms (v1: 1,054 ms).
 
 ## How it works
 
@@ -134,6 +162,12 @@ On an 8 GB laptop with no GPU (Intel, 12 threads, AVX2), Q8_0 answered a two-que
 The same request took 102.6 s in full precision. The guardrail verdicts were identical.
 
 ## Training
+
+**v1.1:** continued from v1 on 18,000 items (143 minutes, two T4s): Banking77, TREC and CLINC150 training
+splits (3,000 each), BoolQ, MNLI and AG News (1,000 each), MCP safety data and abstain items (2,000 each);
+70% of items trained with the letter readout, 30% with option text; half of the sampled wrong options chosen
+as the nearest names to the right one; learning rate 1e-4. Everything below describes v1.
+
 
 - **Base:** Qwen2.5-1.5B-Instruct (fp32), LoRA r=16, α=32, dropout 0.05, all linear layers.
 - **Objective:** cross-entropy + Brier score (a proper scoring rule) over up to 8 sampled options per question;
