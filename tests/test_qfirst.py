@@ -42,11 +42,12 @@ def test_block_lists_every_question_with_letters():
     assert "Levels (lowest to highest): A. low" in block and block.endswith("STATE:\n")
 
 
+@pytest.mark.parametrize("packed", [True, False])
 @pytest.mark.parametrize("which", ["tiny_model_dir", "tiny_qwen_dir"])
-def test_cached_block_matches_plain_passes_and_is_reused(which, request):
+def test_cached_block_matches_plain_passes_and_is_reused(which, packed, request):
     be = HFLocalBackend(request.getfixturevalue(which), device="cpu")
     be.readout = "qfirst"
-    eng = DecisionEngine(be)
+    eng = DecisionEngine(be, qfirst_packed=packed)
     first = eng.answer(STATE, FIT)
     second = eng.answer({"tool_name": "x", "parameters": {}}, FIT)
     third = eng.answer(STATE, FIT)
@@ -55,6 +56,8 @@ def test_cached_block_matches_plain_passes_and_is_reused(which, request):
     for qid in FIT:
         assert all(math.isclose(a, b, abs_tol=1e-4) for a, b in zip(first.probs[qid], ref[qid])), qid
         assert first.probs[qid] == pytest.approx(third.probs[qid], abs=1e-6)  # the cached block was not altered
+    if packed and which == "tiny_qwen_dir":
+        assert third.extra["packed"] is True  # Qwen takes the one-pass path
 
 
 def test_many_option_questions_fall_back_to_option_text(tiny_model_dir):

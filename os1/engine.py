@@ -55,11 +55,12 @@ def common_prefix_len(seqs: list[list[int]]) -> int:
 
 
 class DecisionEngine:
-    def __init__(self, backend: HFLocalBackend | GGUFBackend, qcache_size: int = 16) -> None:
+    def __init__(self, backend: HFLocalBackend | GGUFBackend, qcache_size: int = 16, qfirst_packed: bool = True) -> None:
         self.be = backend
         # questions-first: the encoded question block per distinct question set (it is the same on every call)
         self._qcache: "OrderedDict[tuple, tuple]" = OrderedDict()
         self.qcache_size = qcache_size
+        self.qfirst_packed = qfirst_packed  # state + all question rows in one pass (falls back if refused)
 
     @classmethod
     def load(cls, backend: str, model: str, **kwargs: Any) -> "DecisionEngine":
@@ -108,6 +109,7 @@ class DecisionEngine:
             res = self._answer_qfirst(state, fit)
             probs.update(res.probs)
             extra["qcache_hit"] = res.extra.get("qcache_hit")
+            extra["packed"] = res.extra.get("packed")
         if rest:
             probs.update((self._answer_batched(state, rest) if len(rest) > 1 else
                           EngineResult(probs={k: list(self.be.predict(Item(k, "engine", state, q, 0))[0])
@@ -141,6 +143,17 @@ class DecisionEngine:
                 self._qcache.move_to_end(key)
             n_prefix, pcache, sufs, ans = entry
             s_ids = qfirst_state_ids(be.tok, state)
+            if self.qfirst_packed:
+                try:
+                    logits = self._qfirst_packed_logits(pcache, n_prefix, s_ids, sufs)
+                    return self._qfirst_result(qids, sufs, ans, logits, n_prefix + len(s_ids), t0, hit, True)
+                except FloatingPointError:
+                    raise
+                except Exception:  # an architecture that refuses custom 4D masks: use the two-pass path
+                    self.qfirst_packed = False
+                    if pcache.get_seq_length() != n_prefix:  # never reuse a block cache left dirty
+                        self._qcache.pop(key, None)
+                        return self._answer_qfirst(state, questions)
             cache = copy.deepcopy(pcache)  # the cached block stays untouched for the next call
             out = be.lm(input_ids=torch.tensor([s_ids], device=dev), use_cache=True, **be._keep_last(),
                         **{cache_kw: cache})
@@ -157,16 +170,62 @@ class DecisionEngine:
             pos = (P + torch.arange(Ls)).unsqueeze(0).expand(Q, Ls)
             logits = be.lm(input_ids=ids.to(dev), attention_mask=att.to(dev), position_ids=pos.to(dev),
                            use_cache=True, **{cache_kw: cache}).logits.float()
+        last = torch.stack([logits[i, len(sufs[i]) - 1] for i in range(len(qids))])
+        return self._qfirst_result(qids, sufs, ans, last, P, t0, hit, False)
+
+    def _qfirst_packed_logits(self, pcache, n_prefix: int, s_ids: list[int], sufs: list[list[int]]):
+        """State and every question row in ONE forward pass. A 4D mask lets each row see the cached block,
+        the state and its own tokens, but not the other rows; rows reuse the same positions, exactly as if
+        each were its own sequence. One pass instead of two halves the fixed per-pass cost (about 35-40 ms
+        for a 1.5B model on a T4), and nothing is copied: the block's cache is cropped back afterwards."""
+        be, torch = self.be, self.be.torch
+        dev = be.device
+        Ls = len(s_ids)
+        flat = list(s_ids)
+        pos = list(range(n_prefix, n_prefix + Ls))
+        spans, last_idx = [], []
+        for sfx in sufs:
+            start = len(flat)
+            flat += sfx
+            pos += range(n_prefix + Ls, n_prefix + Ls + len(sfx))
+            spans.append((start, len(flat)))
+            last_idx.append(len(flat) - 1)
+        T = len(flat)
+        allow = torch.zeros((T, n_prefix + T), dtype=torch.bool)
+        allow[:, :n_prefix] = True  # everything sees the cached question block
+        allow[:, n_prefix:n_prefix + Ls] = torch.tril(torch.ones((T, Ls), dtype=torch.bool), diagonal=0)
+        allow[Ls:, n_prefix:n_prefix + Ls] = True  # rows see the whole state
+        for a, b in spans:  # each row sees itself, causally
+            allow[a:b, n_prefix + a:n_prefix + b] = torch.tril(torch.ones((b - a, b - a), dtype=torch.bool))
+        mask = allow[None, None].to(dev)
+        cache_kw = be._cache_kw()
+        kw = {"logits_to_keep": torch.tensor(last_idx, device=dev)} if be._keep_last() else {}
+        try:
+            out = be.lm(input_ids=torch.tensor([flat], device=dev), attention_mask=mask,
+                        position_ids=torch.tensor([pos], device=dev), use_cache=True, **kw, **{cache_kw: pcache})
+            logits = out.logits[0].float()
+            if logits.shape[0] != len(last_idx):
+                logits = logits[torch.tensor(last_idx, device=logits.device)]
+        finally:  # back to just the question block for the next call (negative = tokens to remove,
+            extra_tokens = pcache.get_seq_length() - n_prefix  # which every transformers version accepts)
+            if extra_tokens > 0:
+                pcache.crop(-extra_tokens)
+            if pcache.get_seq_length() != n_prefix:
+                raise RuntimeError("question-block cache could not be restored")
+        return logits
+
+    def _qfirst_result(self, qids, sufs, ans, last_logits, n_tokens, t0, hit, packed) -> EngineResult:
+        torch = self.be.torch
         probs: dict[str, list[float]] = {}
         for i, qid in enumerate(qids):
-            lp = torch.log_softmax(logits[i, len(sufs[i]) - 1], dim=-1).cpu()
+            lp = torch.log_softmax(last_logits[i], dim=-1).cpu()
             sc = [float(lp[t]) for t in ans[i]]
             if any(math.isnan(x) or math.isinf(x) for x in sc):
                 raise FloatingPointError(f"non-finite scores for question {qid!r}; retry with dtype float32")
             m = max(sc)
             probs[qid] = normalize([math.exp(x - m) for x in sc])
-        return EngineResult(probs=probs, total_prompt_tokens=P, latency_ms=(time.perf_counter() - t0) * 1000.0,
-                            extra={"qcache_hit": hit})
+        return EngineResult(probs=probs, total_prompt_tokens=n_tokens, latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            extra={"qcache_hit": hit, "packed": packed})
 
     def _prepare(self, state: str | dict, questions: dict[str, Question]):
         be = self.be
@@ -358,6 +417,7 @@ def bench(engine: DecisionEngine, items: list[Item], counts: list[int], mixed: b
         rows.append({"questions": n, "separate_ms": sep, "engine_ms": med(eng_ms), "batched_ms": med(bat_ms),
                      "batched_p95_ms": _pct(bat_ms, 0.95), "speedup": sep / max(med(eng_ms), 1e-9),
                      "batched_speedup": sep / max(med(bat_ms), 1e-9),
+                     "first_call_ms": bat_ms[0] if bat_ms else float("nan"),  # includes encoding the question block
                      "own_question_acc": (sum(hits) / len(hits)) if hits else float("nan")})
     return rows
 
@@ -376,6 +436,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-separate", action="store_true", help="skip the one-call-per-question baseline")
     p.add_argument("--json", default=None, help="also write the rows to this .json file")
     p.add_argument("--dtype", default="auto")
+    p.add_argument("--two-pass", action="store_true",
+                   help="questions-first adapters: state and question rows in two passes, not one (for comparison)")
     a = p.parse_args(argv)
     kw: dict[str, Any] = {}
     if a.backend == "gguf":
@@ -387,6 +449,7 @@ def main(argv: list[str] | None = None) -> None:
     if a.backend == "os1":
         kw["adapter"] = a.adapter
     eng = DecisionEngine.load(a.backend, a.model, **kw)
+    eng.qfirst_packed = not a.two_pass
     items = load_items(a.file)[: a.n_items]
     engine_warm = eng.answer(items[0].state, {"w": items[0].question})  # load kernels / caches
     del engine_warm
@@ -399,6 +462,9 @@ def main(argv: list[str] | None = None) -> None:
     for r in rows:
         print(f"| {r['questions']} | {r['separate_ms']:.0f} | {r['engine_ms']:.0f} | {r['batched_ms']:.0f} "
               f"| {r['batched_p95_ms']:.0f} | {r['batched_speedup']:.2f}x | {r['own_question_acc']:.3f} |")
+    if getattr(eng.be, "readout", "text") == "qfirst":
+        print(f"questions-first: {'one pass' if eng.qfirst_packed else 'two passes'} per call; first call per "
+              f"question set (encodes the block): " + ", ".join(f"{r['questions']}q {r['first_call_ms']:.0f} ms" for r in rows))
     if a.json:
         import json
 
