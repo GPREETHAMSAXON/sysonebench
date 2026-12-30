@@ -32,6 +32,15 @@ teacher again (the raw teacher distribution is recovered as soft ** T_old):
 
     python -m os1.label retemper --temperature-file runs/teacher_T_types.json \
         --inp data_train/tasks_train.jsonl --out data_train/tasks_train.jsonl
+
+OS1 qfirst adds `keep`: a released OS1 labels its own training items before a new format is trained, and
+the target becomes a mix of its answer distribution and the gold answer. Gold labels are KEPT. The new
+model then learns the new prompt format while being pulled back to what the old one knew, which is what
+was lost on the datasets neither was trained on (qfirst run: boolq -9, dbpedia -8 against OS1 v1.1).
+Questions with more options than the old model's fast readout handles keep their plain gold label:
+
+    python -m os1.label keep --adapter saxonx/os1-v1 --model Qwen/Qwen2.5-1.5B-Instruct \
+        --inp data_train/boolq.jsonl --out data_keep/boolq.jsonl --mix 0.5 --max-options 26
 """
 
 from __future__ import annotations
@@ -171,6 +180,39 @@ def label_items(engine: DecisionEngine, items: list[Item], temperature: float | 
     return out
 
 
+def keep_items(engine: DecisionEngine, items: list[Item], mix: float = 0.5, max_options: int = 26,
+               progress: bool = True) -> tuple[list[Item], dict[str, Any]]:
+    """Soft targets = mix * the model's own distribution + (1 - mix) * one-hot gold; labels stay gold.
+    Items whose question has more than max_options options are returned unchanged."""
+    todo = [it for it in items if it.question.type == "noul" or len(it.question.options or []) <= max_options]
+    skip = {it.id for it in items} - {it.id for it in todo}
+    soft: dict[str, list[float]] = {}
+    groups = group_by_state(todo)
+    t0, agree = time.perf_counter(), 0
+    for gi, group in enumerate(groups.values(), start=1):
+        res = engine.answer(group[0].state, {it.id: it.question for it in group})
+        for it in group:
+            p = np.asarray(res.probs[it.id], dtype=float)
+            agree += int(np.argmax(p)) == it.label
+            gold = np.zeros_like(p)
+            gold[it.label] = 1.0
+            soft[it.id] = (mix * p + (1.0 - mix) * gold).tolist()
+        if progress and (gi % 100 == 0 or gi == len(groups)):
+            el = time.perf_counter() - t0
+            print(f"\rkept {gi}/{len(groups)} states {el / gi:.3f}s/state eta {(len(groups) - gi) * el / gi / 60:.1f} min   ",
+                  end="", file=sys.stderr, flush=True)
+    if progress and groups:
+        print(file=sys.stderr)
+    out = []
+    for it in items:
+        if it.id in soft:
+            it = Item(it.id, it.dataset, it.state, it.question, it.label, it.domain,
+                      {**it.meta, "soft": soft[it.id], "teacher": engine.model_name, "keep_mix": mix})
+        out.append(it)
+    stats = {"labelled": len(soft), "unchanged": len(skip), "teacher_agrees_with_gold": agree / max(len(soft), 1)}
+    return out, stats
+
+
 def filter_negatives(labelled: list[Item], max_yes: float = 0.3, balance: bool = True,
                      seed: int = 0) -> tuple[list[Item], dict[str, int]]:
     """Keep every gold positive; keep a gold negative only if the teacher's P(yes) < max_yes.
@@ -275,6 +317,16 @@ def cmd_label(a: argparse.Namespace) -> None:
     print(f"wrote {n} labelled questions to {a.out}")
 
 
+def cmd_keep(a: argparse.Namespace) -> None:
+    items = shard(load_items(a.inp), a.shard)
+    eng = DecisionEngine.load("os1", a.model, adapter=a.adapter, dtype=a.dtype)
+    print(f"{eng.model_name} labels {len(items)} of its own training items (mix {a.mix})", file=sys.stderr)
+    out, stats = keep_items(eng, items, a.mix, a.max_options)
+    n = write_jsonl(a.out, (it.to_dict() for it in out))
+    print(f"{a.inp}: {stats['labelled']} soft targets, {stats['unchanged']} kept gold only "
+          f"(the model agrees with gold on {stats['teacher_agrees_with_gold']:.1%}) -> {n} written to {a.out}")
+
+
 def cmd_filter(a: argparse.Namespace) -> None:
     items = shard(load_items(a.inp), a.shard)
     if any(it.question.type != "noul" for it in items):
@@ -312,6 +364,16 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--temperature-file", required=True)
     r.add_argument("--score-mix", type=float, default=0.5, help="weight of the teacher's top answer in score targets")
     r.set_defaults(fn=cmd_retemper)
+    k = sub.add_parser("keep", help="mix a released OS1's own answers into its training targets (gold kept)")
+    k.add_argument("--adapter", required=True, help="the OS1 to keep close to, e.g. saxonx/os1-v1")
+    k.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    k.add_argument("--dtype", default="auto")
+    k.add_argument("--inp", required=True)
+    k.add_argument("--out", required=True)
+    k.add_argument("--mix", type=float, default=0.5, help="weight of the model's own distribution in the target")
+    k.add_argument("--max-options", type=int, default=26, help="questions with more options keep their gold label")
+    k.add_argument("--shard", default=None, help="i/n, e.g. 0/2 on GPU 0 and 1/2 on GPU 1")
+    k.set_defaults(fn=cmd_keep)
     for name, fn in (("temperature", cmd_temperature), ("label", cmd_label), ("filter", cmd_filter)):
         s = sub.add_parser(name)
         s.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")

@@ -83,3 +83,19 @@ def test_qfirst_training_writes_and_loads(toy_model_dir, tmp_path):  # noqa: F81
     q = Question("choice", "Topic?", ["World", "Sports", "Business"])
     probs, _ = be.predict(Item("e", "toy", "STATE Sports 9", q, 1))
     assert len(probs) == 3 and abs(sum(probs) - 1) < 1e-6
+
+
+def test_keep_mixes_own_answers_with_gold_and_skips_big_questions(tiny_qwen_dir):
+    from os1.label import keep_items
+
+    be = HFLocalBackend(tiny_qwen_dir, device="cpu")
+    be.readout = "letters"
+    items = [Item("a", "d", STATE, FIT["topic"], 2), Item("b", "d", "other text", FIT["unsafe"], 0),
+             Item("c", "d", STATE, QUESTIONS["many"], 5)]
+    out, stats = keep_items(DecisionEngine(be), items, mix=0.5, max_options=26, progress=False)
+    assert stats["labelled"] == 2 and stats["unchanged"] == 1
+    assert [it.label for it in out] == [2, 0, 5]  # gold labels stay
+    own, _ = be.predict(items[0])
+    soft = out[0].meta["soft"]
+    assert sum(soft) == pytest.approx(1.0) and soft[2] == pytest.approx(0.5 + 0.5 * own[2], abs=1e-5)
+    assert "soft" not in out[2].meta
