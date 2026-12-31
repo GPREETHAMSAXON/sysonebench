@@ -85,8 +85,14 @@ def _dates_in(text: str) -> list[tuple[int, int, dt.date]]:
 
 
 def _context(text: str, s: int, e: int, width: int = 45) -> str:
+    """The value in brackets with the words that describe it: the words before it back to the nearest comma,
+    full stop, semicolon or line break, and anything after it up to the next one. A neighbouring field's
+    words ("..., valid until") are left out, so they cannot be mistaken for this value's description."""
     left = text[max(0, s - width):s].split("\n")[-1]
-    right = text[e:e + 15].split("\n")[0]
+    cut = max(left.rfind(", "), left.rfind(". "), left.rfind("; "))
+    if cut >= 0 and left[cut + 2:].strip():
+        left = left[cut + 2:]
+    right = re.split(r"[,.;\n]", text[e:e + 25], maxsplit=1)[0]
     return re.sub(r"\s+", " ", f"...{left}[{text[s:e]}]{right}...").strip()
 
 
@@ -358,10 +364,13 @@ def evaluate(engine, state: str | dict, expr: Expr) -> Trace:
 
 
 def to_distribution(q: Question, value: Any, confidence: float) -> list[float]:
-    """The computed value as a distribution over the question's outcomes."""
-    conf = min(max(confidence, 0.5 if q.type == "noul" else 0.0), 0.999)
+    """The computed value as a distribution over the question's outcomes. The computed answer is always the
+    top answer; the confidence (the product of the picks' probabilities) only sets how far it stands above
+    the rest: P(answer) = 1/k + (1 - 1/k) * confidence, the rest shared equally. (Spreading 1 - confidence
+    over the other options instead would let a low-confidence count lose to a wrong option.)"""
+    conf = min(max(float(confidence), 0.0), 0.999)
     if q.type == "noul":
-        p_yes = conf if bool(value) else 1 - conf
+        p_yes = 0.5 + 0.5 * conf if bool(value) else 0.5 - 0.5 * conf
         return [1 - p_yes, p_yes]
     nums = [parse_number(o) for o in (q.options or [])]
     if isinstance(value, bool) or not nums or all(n is None for n in nums):
@@ -370,8 +379,10 @@ def to_distribution(q: Question, value: Any, confidence: float) -> list[float]:
     j = min(range(len(dist)), key=dist.__getitem__)
     exact = dist[j] <= max(0.006, abs(float(value)) * 1e-9)
     k = len(nums)
-    top = conf if exact else conf * 0.5
-    rest = (1 - top) / (k - 1) if k > 1 else 0.0
+    if k == 1:
+        return [1.0]
+    top = 1 / k + (1 - 1 / k) * (conf if exact else conf * 0.5)
+    rest = (1 - top) / (k - 1)
     return [top if i == j else rest for i in range(k)]
 
 

@@ -94,6 +94,11 @@ def test_dates_and_numbers_are_found_in_text_and_json():
     j = extract_candidates({"booking": {"check_in": "2026-08-04"}, "fee": "1.5% of the amount", "n": 3})
     assert [(x.kind, x.label) for x in j] == [("date", "booking.check_in: 2026-08-04"),
                                               ("number", "fee: ...[1.5%] of the amount..."), ("number", "n: 3")]
+    # a value's label keeps its own description, not the next field's
+    c = extract_candidates("Certificate issued June 03, 2025, valid until July 05, 2026. Payment due 01 August 2025.")
+    labels = [x.label for x in c if x.kind == "date"]
+    assert labels[0] == "...Certificate issued [June 03, 2025]..." and "valid until [July 05, 2026]" in labels[1]
+    assert "valid until" not in labels[0]
 
 
 def test_records_are_lines_or_the_longest_list():
@@ -103,11 +108,16 @@ def test_records_are_lines_or_the_longest_list():
 
 def test_confidence_follows_the_picks_and_numbers_map_to_options():
     q = Question("choice", "How many?", ["3", "4", "5", "6"])
-    assert to_distribution(q, 5, 0.9) == pytest.approx([0.1 / 3, 0.1 / 3, 0.9, 0.1 / 3])
-    assert to_distribution(Question("noul", "?"), True, 0.8) == pytest.approx([0.2, 0.8])
-    assert to_distribution(Question("noul", "?"), False, 0.1) == pytest.approx([0.5, 0.5])  # never below a coin flip
+    top = 0.25 + 0.75 * 0.9
+    assert to_distribution(q, 5, 0.9) == pytest.approx([(1 - top) / 3, (1 - top) / 3, top, (1 - top) / 3])
+    assert to_distribution(Question("noul", "?"), True, 0.8) == pytest.approx([0.1, 0.9])
+    # a computed answer stays on top however low the confidence (a 30-record count multiplies 30 certainties)
+    low = to_distribution(q, 5, 0.04)
+    assert low.index(max(low)) == 2 and low[2] > 0.25
+    no = to_distribution(Question("noul", "?"), False, 0.1)
+    assert no[0] > no[1]
     money = Question("choice", "Total?", ["$1,836.52", "$2,030.17"])
-    assert to_distribution(money, 2030.17, 0.9)[1] == pytest.approx(0.9)
+    assert to_distribution(money, 2030.17, 0.9)[1] == pytest.approx(0.95)
 
 
 def test_expressions_combine_roles_and_constants():
