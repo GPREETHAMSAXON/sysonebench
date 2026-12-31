@@ -126,6 +126,23 @@ def chat_prefix_ids(tok: Any, prompt: str) -> list[int]:
     return tok(text, add_special_tokens=False)["input_ids"]
 
 
+def _sdpa_without_gqa_flag(torch: Any) -> bool:
+    """On GPUs without FlashAttention (T4 and older, compute capability < 8), PyTorch runs grouped-query
+    attention requested with enable_gqa=True on the math kernel, which builds the whole heads x n x n score
+    matrix: about 40 GB for a 30K-token prompt. Repeating the key/value heads instead lets SDPA use its
+    memory-efficient kernel (memory grows with n, not n squared). Returns True when that switch is in place."""
+    try:
+        if torch.cuda.get_device_capability()[0] >= 8:
+            return False
+        import transformers.integrations.sdpa_attention as sdpa
+    except Exception:  # noqa: BLE001 - older transformers: nothing to switch
+        return False
+    if not hasattr(sdpa, "use_gqa_in_sdpa"):
+        return False
+    sdpa.use_gqa_in_sdpa = lambda *a, **k: False
+    return True
+
+
 class HFLocalBackend:
     """Exact option likelihoods from a local causal LM: P(option text | prompt).
 
@@ -172,6 +189,8 @@ class HFLocalBackend:
             self.lm = AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype).to(self.device).eval()
         self.batch_size = batch_size
         self.prefix_cache = prefix_cache
+        if self.device.startswith("cuda") and _sdpa_without_gqa_flag(torch):
+            self.prefill_chunk = 0  # memory-efficient attention: long prompts fit in one pass
 
     def _prefix_ids(self, prompt: str) -> list[int]:
         return chat_prefix_ids(self.tok, prompt)
@@ -213,10 +232,35 @@ class HFLocalBackend:
 
         return {"logits_to_keep": 1} if "logits_to_keep" in inspect.signature(self.lm.forward).parameters else {}
 
+    prefill_chunk = 2048  # prompts longer than this are encoded in chunks (see _prefill)
+
+    def _prefill(self, ids: list[int]):
+        """One forward pass over a prompt, returning the output with its KV cache. Prompts longer than
+        prefill_chunk go through in chunks on a growing cache: attention then needs memory for
+        chunk x prompt scores instead of prompt x prompt. Without it a 30K-token prompt asks a T4 for
+        about 40 GB (12 heads x 30K x 30K in fp32 on the math kernel, which grouped-query attention falls back to)."""
+        torch = self.torch
+        keep = self._keep_last()
+        n, step = len(ids), int(self.prefill_chunk or 0)
+        if step <= 0 or n <= step:
+            try:
+                return self.lm(input_ids=torch.tensor([ids], device=self.device), use_cache=True, **keep)
+            except torch.cuda.OutOfMemoryError:
+                if n <= 2048:
+                    raise
+                torch.cuda.empty_cache()
+                step = 2048  # fall back to chunks for this prompt
+        cache, out = None, None
+        for s in range(0, n, step):
+            kw = {self._cache_kw(): cache} if cache is not None else {}
+            out = self.lm(input_ids=torch.tensor([ids[s:s + step]], device=self.device), use_cache=True, **keep, **kw)
+            cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
+        return out
+
     def _scores_cached(self, prefix: list[int], conts: list[list[int]]) -> list[float]:
         torch = self.torch
         with torch.inference_mode():
-            out = self.lm(input_ids=torch.tensor([prefix], device=self.device), use_cache=True, **self._keep_last())
+            out = self._prefill(prefix)
             first_logp = torch.log_softmax(out.logits[0, -1].float(), dim=-1).cpu()  # predicts option token 0
             base_cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None)
             return self._score_conts(first_logp, base_cache, len(prefix), conts)

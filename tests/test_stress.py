@@ -107,3 +107,16 @@ def test_long_passages_with_a_real_tokenizer(tiny_model_dir):
         # (this test tokenizer has no byte-level decoder, so trimmed text re-tokenizes a little longer;
         # Qwen's round-trips, and the notebook checks the 32K set stays under the model's limit)
         assert 600 * 0.9 <= n <= 600 * 1.25 and r.meta["state_tokens"] == n
+
+
+@pytest.mark.parametrize("which", ["tiny_model_dir", "tiny_qwen_dir"])
+def test_long_prompts_encoded_in_chunks_give_the_same_answer(which, request):
+    from sysonebench.backends import HFLocalBackend
+
+    be = HFLocalBackend(request.getfixturevalue(which), device="cpu")
+    it = Item("x", "d", " ".join(f"word{i}" for i in range(150)), Question("choice", "Pick one", ["red", "green", "blue"]), 0)
+    be.prefill_chunk = 0
+    whole, _ = be.predict(it)
+    be.prefill_chunk = 16  # many chunks
+    chunked, _ = be.predict(it)
+    assert chunked == pytest.approx(whole, abs=1e-5)
