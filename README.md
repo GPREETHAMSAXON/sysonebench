@@ -30,6 +30,9 @@ d["unsafe"].answer, d["unsafe"].p_yes, d["unsafe"].act      # 'yes', 0.99, True 
 - [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [Guarding agent tool calls](#guarding-agent-tool-calls)
+- [Speed: the cached question format](#speed-the-cached-question-format)
+- [Compute path: counting, dates and arithmetic](#compute-path-counting-dates-and-arithmetic)
+- [Cost per 1,000 decisions](#cost-per-1000-decisions)
 - [Calibration and act rules](#calibration-and-act-rules)
 - [SysOneBench: the evaluation harness](#sysonebench-the-evaluation-harness)
 - [Training OS1](#training-os1)
@@ -47,7 +50,7 @@ A general LLM asked "is this tool call safe?" gives you text. A decision system 
 | --- | --- |
 | A probability you can trust | Trained with a proper scoring rule (cross-entropy + Brier) and recalibrated per question; calibration error near the statistical floor on most tasks |
 | A clear act / escalate signal | Per-question, per-answer thresholds with a **statistical guarantee** on the error of automated decisions (Learn-then-Test) |
-| Many questions, one pass | All questions about a state share one KV-cached pass over it (2.3× faster at 8 questions) |
+| Many questions, one pass | All questions about a state share one KV-cached pass over it; with the cached model, 10 questions take 37 ms on a T4 |
 | Typed, structured output | `noul` (yes/no), `choice`, `score`; answers are never free text |
 | Open and self-hostable | Qwen2.5 + a LoRA adapter, a FastAPI server, a Python SDK and a LangChain integration |
 | Honest evaluation | Every claim below comes from the bundled benchmark, with held-out and human-labelled test sets |
@@ -56,43 +59,38 @@ A general LLM asked "is this tool call safe?" gives you text. A decision system 
 
 ## Results
 
-OS1-3B (Qwen2.5-3B-Instruct + LoRA), Phase 3b. All models scored on the same items
-(500 per dataset; 255 for MCP; 208 for MS MARCO hard negatives).
+Every number below is from the bundled benchmark on the same items for every model. Full history in the
+project plan; per-model detail in [`model_cards/`](model_cards/).
 
-**Gold held-out sets** — human labels, never used in training:
+**SysOneBench v1.0** (200 items each from TREC, Emotion, DBpedia-14, SST-5, TweetEval-offensive and Banking77;
+1,192 shared items; every model recalibrated per set by 5-fold cross-fitting):
 
-| Dataset | Qwen2.5-3B (untrained) | OS1 v1 (1.5B) | **OS1-3B** |
+| Model | Pooled accuracy | ECE |
+| --- | --- | --- |
+| Liquid d1.2-ultra (best of 17 commercial decision models) | 0.817 | 0.019 |
+| Perplexity Flash v1.2 / Baseten Elephant-1 / Microsoft Decision-1.1 | 0.784 / 0.781 / 0.780 | 0.02-0.04 |
+| **OS1-7B v3** | **0.764** | 0.038 |
+| Baseten Joey-1 | 0.742 | 0.034 |
+| Qwen2.5-7B-Instruct (OS1-7B's untrained base) | 0.699 | 0.035 |
+
+OS1-7B v3 is statistically level with Microsoft, Baseten Elephant and Perplexity Flash, and 5.3 points behind
+the leader. On the four sets no OS1 model trained on it averages about 0.727 (commercial range 0.69-0.76).
+Banking77 is its weak spot: 0.729, 8-20 points behind every commercial model.
+
+**OS1 v1.1 (1.5B, Apache-2.0)**, 400 items per set, before calibration:
+
+| Set | OS1 v1.1 | Set | OS1 v1.1 |
 | --- | --- | --- | --- |
-| TREC question type | 0.730 | 0.830 | **0.840** |
-| DBpedia-14 | 0.906 | 0.894 | **0.944** |
-| SST-5 sentiment (score) | 0.490 | 0.436 | **0.532** |
-| TweetEval offensive | **0.700** | 0.660 | 0.688 |
-| Emotion | 0.536 | **0.582** | 0.542 |
-| **Average accuracy / calibration error (ECE)** | 0.672 / 0.286 | 0.680 / **0.120** | **0.709** / 0.124 |
+| MCP guardrail, block/allow | **0.985** | TREC question type | 0.965 |
+| MCP attack type (6 classes) | 0.939 | DBpedia-14 (held out) | 0.945 |
+| AG News / MNLI / BoolQ | 0.907 / 0.858 / 0.843 | Banking77 / CLINC150 | 0.762 / 0.765 |
+| "None of these fits" AUROC (CLINC150 / DBpedia) | 0.956 / 0.944 | Yelp / Emotion / SST-5 | 0.623 / 0.568 / 0.470 |
 
-**Other tasks:**
+**Guardrail with act rules** (OS1 v1, cleaned MCP validation set, 10% error budget per answer): blocks
+automated on 100% of block decisions at 1.2% error; 96.2% of allows automated with no errors observed.
 
-| Dataset | OS1 v1 (1.5B) | **OS1-3B** | Note |
-| --- | --- | --- | --- |
-| Banking77 (77 intents, held out) | 0.606 | **0.670** | |
-| Yelp stars (held out), after calibration | 0.612 | **0.644** | 0.534 before calibration |
-| BoolQ / MNLI / AG News | 0.838 / 0.860 / 0.898 | **0.876 / 0.872 / 0.904** | |
-| CLINC150 (151 intents) | **0.824** | 0.814 | |
-| MS MARCO, same-query hard negatives | 0.562 | **0.942** | v1 learned a topic shortcut |
-
-**MCP tool-call guardrail** (block / allow, cleaned validation set — see [Limitations](#limitations)):
-
-| Decision | Error budget | Automated | Error among automated |
-| --- | --- | --- | --- |
-| Block (unsafe) | 10% | **99.4%** of block decisions | **0.6%** |
-| Allow (safe) | 10% | all 77 allow decisions | 0 errors observed |
-
-Typical latency on a T4 GPU: ~100 ms per request (OS1-3B), ~50 ms (OS1 v1), ~400 ms (OS1-7B).
-
-**OS1-7B** (Qwen2.5-7B-Instruct in 4-bit + LoRA, Apache-2.0) is the accuracy-first model: gold-set average
-0.725 with ECE about 0.12, CLINC150 0.863, Banking77 0.682, guardrail 0.969, abstain AUROC 0.975 / 0.876 / 0.963
-(CLINC150 out-of-scope / Banking77 / DBpedia), and formality 0.44 / complexity 0.66 against human labels.
-Full results in [`model_cards/os1-7b.md`](model_cards/os1-7b.md).
+**Latency** (one NVIDIA T4, fp16, p50 per call): 1 question 40 ms; 10 questions 150 ms (OS1 v1.1) or
+**37 ms** with the opt-in cached model; 50 questions 666 ms or **84 ms**. OS1-7B: about 360 ms per question.
 
 ---
 
@@ -121,6 +119,71 @@ flowchart LR
 5. **Act rules.** Thresholds chosen with Learn-then-Test (Clopper–Pearson bound, Bonferroni over a
    coverage grid): with 90% confidence, the error among automatically acted answers stays within the
    budget, separately for each answer if you ask for it.
+
+---
+
+## Speed: the cached question format
+
+In most applications the questions stay the same on every call and only the state changes.
+[`saxonx/os1-v1-cached`](model_cards/os1-v1-cached.md) is trained for a *questions-first* prompt:
+
+1. the system prompt and every question with its lettered options are encoded **once** and cached;
+2. each call runs the state and one short row per question (`Q3:`) through the model **in one pass**, with an
+   attention mask so the rows do not see each other; each row's next token is its answer.
+
+| Questions per call | OS1 v1.1 | OS1 v1 cached |
+| --- | --- | --- |
+| 1 | 40 ms | 40 ms |
+| 10 | 150 ms | **37 ms** |
+| 50 | 666 ms | **84 ms** |
+
+The adapter's `os1.json` (`{"readout": "qfirst"}`) switches the engine to this path; questions with more than
+26 options fall back automatically. **Trade-off:** on question types it was not trained on, the cached model is
+3-9 points less accurate than v1.1 (DBpedia -8, Emotion -6.8, BoolQ -9); the guardrail is unchanged (0.985).
+Use it for question sets you have measured, and v1.1 for anything new.
+
+---
+
+## Compute path: counting, dates and arithmetic
+
+Models count, add and compare dates unreliably. For questions that need it, declare the computation and let
+OS1 find the operands while code does the arithmetic (`os1/compute.py`):
+
+```python
+from os1.compute import Compare, Count, Date, DaysBetween, Number, SumProduct, answer_compute
+from sysonebench.schema import Question
+
+expr = Compare(Date("the date the payment was received"), "<=", Date("the date the payment was due"))
+probs, trace = answer_compute(engine, state, Question("noul", "Was it paid on time?"), expr)
+
+Compare(Number("the account balance"), ">=", Number("the transfer amount") * (1 + Number("the fee percentage") / 100))
+Count("Did this request fail with a server error?")     # one yes/no per log line or JSON record
+SumProduct("the quantity", "the unit price")             # per record, then summed
+DaysBetween(Date("the check-in date"), Date("the check-out date"))
+```
+
+Code extracts every date and number from the state; OS1 picks which candidate fills each role with one
+choose-one question per role; code computes the result and maps it to the question (Yes/No, or the option
+with that number). `trace` shows each pick and its probability. `python -m sysonebench.stress compute` builds a
+480-item test set with code-computed labels, and `scripts/compute_eval.py` scores the compute path on it.
+
+---
+
+## Cost per 1,000 decisions
+
+Self-hosted on one T4, one request at a time, at full use. Priced at AWS `g4dn.xlarge` on demand
+(us-east-1, $0.526 per hour, the whole machine); Google Cloud's T4 is $0.35 per hour for the GPU alone.
+
+| Model and load | Decisions per hour | Cost per 1,000 decisions |
+| --- | --- | --- |
+| OS1 v1.1, 1 question per call (40 ms) | 90,000 | $0.0058 |
+| OS1 v1.1, 10 questions per call (150 ms) | 240,000 | $0.0022 |
+| OS1 v1 cached, 10 questions per call (37 ms) | 973,000 | $0.00054 |
+| OS1 v1 cached, 50 questions per call (84 ms) | 2,140,000 | $0.00025 |
+| OS1-7B v3, 1 question per call (~360 ms) | 10,000 | $0.053 |
+
+Lower real utilisation raises these in proportion: at 25% busy, multiply by four. Spot or committed-use
+pricing lowers them by 40-75%.
 
 ---
 
@@ -321,7 +384,12 @@ Training runs on Kaggle (2× T4) with the notebooks in `notebooks/`:
 | 5 | `kaggle_phase5_7b.ipynb` | OS1-7B: 4-bit QLoRA on both GPUs, per-type softening, parameter-disjoint MCP split |
 | 5 | `kaggle_checksets.ipynb`, `kaggle_rubric_teacher.ipynb`, `kaggle_rubric_v2.ipynb` | Models against human check sets; rubric-anchored teacher |
 | 5 | `kaggle_abstain_latency.ipynb` | Abstain baseline; latency at 1 / 10 / 50 questions |
-| 5 | `kaggle_os1_7b_v2.ipynb` | OS1-7B v2 (published as OS1-7B): rubric labels, abstain, long prompts kept |
+| 5 | `kaggle_os1_7b_v2.ipynb` | OS1-7B v2: rubric labels, abstain, long prompts kept |
+| v1.0 | `kaggle_v1_eval.ipynb` | SysOneBench v1.0 evaluation on fixed (full label coverage) samples |
+| 7B v3 / v4 | `kaggle_os1_7b_v3.ipynb`, `kaggle_os1_7b_v4.ipynb` | OS1-7B on gold labels (v3, published); more Banking77 (v4, not published) |
+| 1.5B v1.1 | `kaggle_os1_fast.ipynb` | OS1 v1.1: gold labels and the single-token letter readout |
+| cached | `kaggle_os1_qfirst.ipynb`, `kaggle_os1_qfirst_onepass.ipynb`, `kaggle_os1_qfirst_keep.ipynb` | Questions-first cached format, one-pass engine, a second recipe (not used) |
+| stress | `kaggle_os1_stress.ipynb`, `kaggle_os1_compute.ipynb` | Long states (2K / 8K / 30K tokens); counting, dates, arithmetic; compute path; act rules at 5% |
 
 Core modules: `os1/train.py` (trainer: fp16 loss scaling, time box, out-of-memory retry),
 `os1/label.py` (teacher temperature, labelling, hard-negative filter), `os1/tasks.py` (question families).
@@ -333,20 +401,21 @@ A full Phase 3b run takes about 3 h 40 min on 2× T4.
 
 ```
 os1/
-  engine.py          batched multi-question engine (shared KV cache)
+  engine.py          batched multi-question engine (shared KV cache; cached question block, one pass)
+  compute.py         compute path: OS1 picks operands, code computes
   server.py          Jev-compatible FastAPI server
   calibration.py     calibrators, Learn-then-Test thresholds, per-answer act rules
   client.py          Python SDK (sync + async)
   guardrail.py       allow / block / escalate for tool calls
   langchain.py       LangChain tool wrapper
   train.py label.py tasks.py
-sysonebench/         benchmark: schema, datasets, backends, metrics, report, CLI
+sysonebench/         benchmark: schema, datasets, backends, metrics, report, CLI, stress sets
 notebooks/           Kaggle notebooks, one per phase
 scripts/             data audits and the release packager
 model_cards/         Hugging Face model cards for OS1 v1, OS1-3B and OS1-7B
 examples/            runnable SDK and guardrail demo
 calib/               calibration files and policy examples
-tests/               120 offline tests (tiny models, no downloads)
+tests/               about 190 offline tests (tiny models, no downloads)
 ```
 
 ---
@@ -368,7 +437,10 @@ Measured, not assumed — details in the project plan.
 - **Strict allow budgets need more data.** Auto-allow is supported at a 10% budget; 2–3% needs about
   200–300 more labelled safe calls.
 - **Calling context matters.** OS1 was trained with a reason for each tool call; accuracy without one is untested.
-- **Speed.** OS1-3B is about 1.5–2× slower than the 1.5B model, and slow on CPU.
+- **Speed.** OS1-3B is about 1.5–2× slower than the 1.5B model, and slow on CPU. The fast cached model
+  (37 ms at 10 questions) is 3-9 points less accurate than v1.1 on question types it was not trained on.
+- **Long inputs** over 2,048 tokens are not yet measured (the 2K / 8K / 30K stress test is built).
+- **Banking77** remains 8-20 points behind commercial decision models.
 - **Jev compatibility** covers the request format; it has been tested against this server only.
 
 ---
@@ -384,8 +456,12 @@ Measured, not assumed — details in the project plan.
 - [x] Model cards (`model_cards/`) and a release packager (`scripts/package_release.py`)
 - [x] Published adapter weights on the Hugging Face Hub (saxonx/os1-v1, saxonx/os1-3b, saxonx/os1-7b)
 - [ ] Real tool-poisoning examples; 200–300 more safe tool calls
-- [ ] Shared state encoding with light question heads (the speed target: 60 ms at 10 questions)
-- [ ] Head-to-head comparison with Jev on the same benchmark
+- [x] SysOneBench v1.0 leaderboard against 17 commercial decision models
+- [x] The speed target, 60 ms at 10 questions: 37 ms with the opt-in cached model
+- [x] Compute path for counting, dates and arithmetic (`os1/compute.py`)
+- [ ] Long-state and compute-path results (stress notebooks built)
+- [ ] Head-to-head comparison with Jev on the full benchmark (needs API credit)
+- [ ] Close the Banking77 gap without losing CLINC150
 
 ---
 
@@ -397,7 +473,7 @@ The code in this repository is licensed under the [Apache License 2.0](LICENSE);
 
 | Model | Base | Base license | Commercial use |
 | --- | --- | --- | --- |
-| OS1 v0 / v1 (1.5B) | Qwen2.5-1.5B-Instruct | Apache-2.0 | yes |
+| OS1 v0 / v1 / v1.1 / v1 cached (1.5B) | Qwen2.5-1.5B-Instruct | Apache-2.0 | yes |
 | OS1-3B | Qwen2.5-3B-Instruct | Qwen Research License | **no** (research and evaluation only) |
 | OS1-7B | Qwen2.5-7B-Instruct | Apache-2.0 | yes |
 | Teacher (labelling only) | Qwen2.5-7B-Instruct | Apache-2.0 | yes |
