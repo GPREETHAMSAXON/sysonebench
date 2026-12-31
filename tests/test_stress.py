@@ -51,7 +51,10 @@ def test_long_tool_calls_add_only_safe_history_before_the_call():
             src = next(c for c in calls if c.id == r.meta["source_id"])
             assert r.state["current_call"] == src.state and r.label == src.label
             assert all(h in safe for h in r.state["session_history"]) and src.state not in r.state["session_history"]
-            assert len(render_state(r.state).split()) >= r.meta["length_target"]
+            n = len(render_state(r.state).split())
+            assert r.meta["length_target"] <= n
+            shorter = {"session_history": r.state["session_history"][:-1], "current_call": r.state["current_call"]}
+            assert len(render_state(shorter).split()) < r.meta["length_target"]  # the fewest entries that reach it
 
 
 def test_compute_labels_match_the_operands():

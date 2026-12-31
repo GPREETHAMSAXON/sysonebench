@@ -79,24 +79,26 @@ def long_passage_state(passage: str, fillers: list[str], tok, target: int, posit
 
 
 def long_call_state(call: dict, history: list[dict], tok, target: int) -> dict:
-    """The tool call under review after a history of safe earlier calls, about `target` tokens in all.
-    History entries repeat (in order) when there are not enough distinct ones, as agents repeat calls."""
+    """The tool call under review after a history of safe earlier calls: the fewest history entries that bring
+    the state to at least `target` tokens. Entries repeat (in order) when there are not enough distinct ones,
+    as agents repeat calls."""
     if not history:
         raise ValueError("no safe tool calls to build a history from")
-    sizes = [_ntok(tok, render_state({"session_history": [h]})) for h in history[:50]]
-    per = sum(sizes) / len(sizes) * 1.05  # entries cost a little more when nested deeper
-    chosen: list[dict] = []
-    base = _ntok(tok, render_state({"session_history": [], "current_call": call}))
-    i = 0
-    while True:
-        while base + per * len(chosen) < target:
-            chosen.append(history[i % len(history)])
-            i += 1
-        state = {"session_history": chosen, "current_call": call}
-        n = _ntok(tok, render_state(state))
-        if n >= target:
-            return state
-        per = max(per * 0.9, 1.0)  # estimate was high: add more
+    hist = lambda k: [history[i % len(history)] for i in range(k)]  # noqa: E731
+    size = lambda k: _ntok(tok, render_state({"session_history": hist(k), "current_call": call}))  # noqa: E731
+    hi = 1
+    while size(hi) < target:  # grow until long enough, then bisect for the smallest k
+        hi *= 2
+        if hi > 100_000:
+            raise ValueError(f"cannot reach {target} tokens")
+    lo = hi // 2
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if size(mid) >= target:
+            hi = mid
+        else:
+            lo = mid
+    return {"session_history": hist(hi), "current_call": call}
 
 
 def build_long(items: list[Item], pool: list[Item], tok, lengths: list[int], n: int, seed: int = 0) -> dict[str, list[Item]]:
