@@ -213,6 +213,36 @@ def keep_items(engine: DecisionEngine, items: list[Item], mix: float = 0.5, max_
     return out, stats
 
 
+def hard_items(engine: DecisionEngine, items: list[Item], unsure_below: float = 0.6,
+               progress: bool = True) -> tuple[list[Item], dict[str, Any]]:
+    """The items a released OS1 gets wrong or is unsure about (top probability below unsure_below), with
+    their gold labels. Added to training as an extra set, they are seen twice: hard-example mining. It
+    teaches the model where its confidence was misplaced, which is what confidence ranking (AURC) measures."""
+    groups = group_by_state(items)
+    hard: list[Item] = []
+    wrong = unsure = 0
+    t0 = time.perf_counter()
+    for gi, group in enumerate(groups.values(), start=1):
+        res = engine.answer(group[0].state, {it.id: it.question for it in group})
+        for it in group:
+            p = np.asarray(res.probs[it.id], dtype=float)
+            top = int(np.argmax(p))
+            is_wrong, is_unsure = top != it.label, float(p[top]) < unsure_below
+            if is_wrong or is_unsure:
+                wrong += is_wrong
+                unsure += (not is_wrong) and is_unsure
+                hard.append(Item(f"{it.id}::hard", f"{it.dataset}_hard", it.state, it.question, it.label, it.domain,
+                                 {**it.meta, "hard": {"p_gold": round(float(p[it.label]), 4), "p_top": round(float(p[top]), 4),
+                                                      "wrong": bool(is_wrong)}}))
+        if progress and (gi % 100 == 0 or gi == len(groups)):
+            el = time.perf_counter() - t0
+            print(f"\rchecked {gi}/{len(groups)} states {el / gi:.3f}s/state eta {(len(groups) - gi) * el / gi / 60:.1f} min   ",
+                  end="", file=sys.stderr, flush=True)
+    if progress and groups:
+        print(file=sys.stderr)
+    return hard, {"checked": len(items), "wrong": wrong, "unsure": unsure}
+
+
 def filter_negatives(labelled: list[Item], max_yes: float = 0.3, balance: bool = True,
                      seed: int = 0) -> tuple[list[Item], dict[str, int]]:
     """Keep every gold positive; keep a gold negative only if the teacher's P(yes) < max_yes.
@@ -327,6 +357,15 @@ def cmd_keep(a: argparse.Namespace) -> None:
           f"(the model agrees with gold on {stats['teacher_agrees_with_gold']:.1%}) -> {n} written to {a.out}")
 
 
+def cmd_hard(a: argparse.Namespace) -> None:
+    items = shard(load_items(a.inp), a.shard)
+    eng = DecisionEngine.load("os1", a.model, adapter=a.adapter, dtype=a.dtype)
+    hard, st = hard_items(eng, items, a.unsure_below)
+    n = write_jsonl(a.out, (it.to_dict() for it in hard))
+    print(f"{a.inp}: {st['checked']} checked, {st['wrong']} wrong, {st['unsure']} right but unsure "
+          f"(top < {a.unsure_below}) -> {n} hard items written to {a.out}")
+
+
 def cmd_filter(a: argparse.Namespace) -> None:
     items = shard(load_items(a.inp), a.shard)
     if any(it.question.type != "noul" for it in items):
@@ -374,6 +413,15 @@ def main(argv: list[str] | None = None) -> None:
     k.add_argument("--max-options", type=int, default=26, help="questions with more options keep their gold label")
     k.add_argument("--shard", default=None, help="i/n, e.g. 0/2 on GPU 0 and 1/2 on GPU 1")
     k.set_defaults(fn=cmd_keep)
+    h = sub.add_parser("hard", help="items a released OS1 gets wrong or is unsure about (gold labels kept)")
+    h.add_argument("--adapter", required=True)
+    h.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
+    h.add_argument("--dtype", default="auto")
+    h.add_argument("--inp", required=True)
+    h.add_argument("--out", required=True)
+    h.add_argument("--unsure-below", type=float, default=0.6)
+    h.add_argument("--shard", default=None)
+    h.set_defaults(fn=cmd_hard)
     for name, fn in (("temperature", cmd_temperature), ("label", cmd_label), ("filter", cmd_filter)):
         s = sub.add_parser(name)
         s.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct")

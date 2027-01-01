@@ -75,6 +75,7 @@ class TrainConfig:
     max_minutes: float = 0.0  # 0 = no time limit
     retry_oom: bool = True  # retry an out-of-memory item with half the options, then with a detached prompt
     detach_prefix_tokens: int = 0  # prompts longer than this run without gradients from the start (0 = only on OOM)
+    detach_keep_tokens: int = 1  # ...except their last this-many tokens (the question and options), which keep gradients
     init_adapter: str | None = None  # continue training this adapter (folder or Hub id) instead of a fresh LoRA
     hard_options: float = 0.0  # share of sampled wrong options picked by word overlap with the right one
     readout: str = "text"  # "text", "letters" or "mixed": letters train single-token answers (the fast path)
@@ -114,15 +115,16 @@ def sample_options(n: int, gold: int, k: int, rng: random.Random, names: list[st
 
 
 def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: str, pad_id: int,
-                  detach_prefix: bool = False):
+                  detach_prefix: bool = False, keep_tokens: int = 1):
     """Sum of log-probabilities of each continuation given the prefix, differentiable.
 
     The prefix runs once; its key/value cache is repeated across the options. Same maths as
     HFLocalBackend._scores_cached, without the deepcopy (which would break autograd).
 
-    detach_prefix: run all but the last prompt token without gradients (no activations kept), so a
-    1,500-token prompt fits in memory on a T4 for a 7B model. The last prompt token and the answer
-    tokens still get gradients, so the item still trains the adapter. The scores are identical.
+    detach_prefix: run all but the last `keep_tokens` prompt tokens without gradients (no activations
+    kept), so a 1,500-token prompt fits on a T4 for a 7B model, or a 12K-token one for the 1.5B. The kept
+    tail (the question and options, with keep_tokens ~ 256) and the answer tokens still get gradients, so
+    the model learns to find the answer in the long state from there. The scores are identical.
     """
     import torch
 
@@ -132,11 +134,12 @@ def option_scores(lm: Any, prefix: list[int], conts: list[list[int]], device: st
     cache_kw = "cache" if "cache" in params else "past_key_values"
     keep = {"logits_to_keep": 1} if "logits_to_keep" in params else {}
 
-    if detach_prefix and len(prefix) > 1:
+    k = max(1, min(int(keep_tokens), len(prefix) - 1)) if len(prefix) > 1 else 0
+    if detach_prefix and k:
         with torch.no_grad():
-            head = lm(input_ids=torch.tensor([prefix[:-1]], device=device), use_cache=True, **keep)
+            head = lm(input_ids=torch.tensor([prefix[:-k]], device=device), use_cache=True, **keep)
         head_cache = getattr(head, "cache", None) or getattr(head, "past_key_values", None)
-        out = lm(input_ids=torch.tensor([prefix[-1:]], device=device), use_cache=True, **keep,
+        out = lm(input_ids=torch.tensor([prefix[-k:]], device=device), use_cache=True, **keep,
                  **{cache_kw: head_cache})
     else:
         out = lm(input_ids=torch.tensor([prefix], device=device), use_cache=True, **keep)
@@ -292,6 +295,11 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
         (out / "train_config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
 
     log(f"loading {cfg.base} on {device} ({cfg.quantize or cfg.dtype}){f', {world} processes' if world > 1 else ''}")
+    if device.startswith("cuda"):
+        from sysonebench.backends import _sdpa_without_gqa_flag
+
+        if _sdpa_without_gqa_flag(torch):  # long prompts: memory-efficient attention on a T4 (see backends)
+            log("attention: memory-efficient SDPA (key/value heads repeated) for long prompts")
     tok = AutoTokenizer.from_pretrained(cfg.base)
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
     if cfg.quantize == "4bit":
@@ -418,7 +426,8 @@ def train(cfg: TrainConfig) -> list[dict[str, float]]:
             stage = "forward"
             try:
                 long_q = use_qfirst and bool(cfg.detach_prefix_tokens) and len(prefix) > cfg.detach_prefix_tokens
-                scores = option_scores(model, prefix, conts, device, pad_id, detach_prefix=detach or long_q)
+                scores = option_scores(model, prefix, conts, device, pad_id, detach_prefix=detach or long_q,
+                                       keep_tokens=cfg.detach_keep_tokens)
                 loss, ce, brier, correct = decision_loss(scores, gold_pos, cfg.brier_weight, target)
                 if not torch.isfinite(loss):  # fp16 overflow on one item: skip it rather than poison the step
                     stats["nonfinite"] += 1
@@ -541,7 +550,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--datasets", default=",".join(d.datasets), help="comma separated names in --data")
     p.add_argument("--out", default=d.out)
     for name in ("max_per_dataset", "max_options", "max_prompt_tokens", "accum", "lora_r", "lora_alpha",
-                 "seed", "log_every", "save_every"):
+                 "seed", "log_every", "save_every", "detach_keep_tokens"):
         p.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(d, name))
     for name in ("epochs", "lr", "warmup_frac", "lora_dropout", "brier_weight", "max_minutes", "hard_options",
                  "letters_frac", "qfirst_max_questions"):

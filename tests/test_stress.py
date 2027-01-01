@@ -120,3 +120,44 @@ def test_long_prompts_encoded_in_chunks_give_the_same_answer(which, request):
     be.prefill_chunk = 16  # many chunks
     chunked, _ = be.predict(it)
     assert chunked == pytest.approx(whole, abs=1e-5)
+
+
+def test_mixed_long_training_set_puts_each_item_at_one_length():
+    from sysonebench.stress import build_long_mixed
+
+    items = _passages(90)
+    rows = build_long_mixed(items, items, WordTok(), [200, 400, 800], n=30)
+    assert len(rows) == 30 and len({r.meta["source_id"] for r in rows}) == 30
+    assert {r.meta["length_target"] for r in rows} == {200, 400, 800}
+    assert {r.dataset for r in rows} == {"long_boolq_mix"}
+    src = {it.id: it for it in items}
+    assert all(src[r.meta["source_id"]].state in r.state and r.label == src[r.meta["source_id"]].label for r in rows)
+
+
+def test_detached_long_prompt_keeps_gradients_on_its_tail(tiny_qwen_dir):
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    from os1.train import option_scores
+
+    lm = AutoModelForCausalLM.from_pretrained(tiny_qwen_dir)
+    prefix, conts = list(range(5, 45)), [[50], [51, 52]]
+    full = option_scores(lm, prefix, conts, "cpu", 0)
+    for keep in (1, 8, 200):
+        part = option_scores(lm, prefix, conts, "cpu", 0, detach_prefix=True, keep_tokens=keep)
+        assert torch.allclose(part, full, atol=1e-5)  # same scores whatever is detached
+        part.sum().backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in lm.parameters())
+        lm.zero_grad()
+
+
+def test_massive_names_come_from_the_rows_and_items_convert():
+    from sysonebench.datasets import SPECS, convert_rows, names_from_text_column
+
+    ds = {"label": [2, 0, 1, 0], "label_text": ["alarm_set", "play_music", "weather_query", "play_music"]}
+    names = names_from_text_column(ds)
+    assert names == ["play_music", "weather_query", "alarm_set"]
+    (it,) = convert_rows(SPECS["massive"], [{"text": "wake me at 7", "label": 2, "_row": 0}], names, split="train")
+    assert it.question.options[it.label] == "alarm set" and len(it.question.options) == 3
+    with pytest.raises(RuntimeError):
+        names_from_text_column({"label": [0, 2], "label_text": ["a", "c"]})

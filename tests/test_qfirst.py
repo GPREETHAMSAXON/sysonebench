@@ -99,3 +99,17 @@ def test_keep_mixes_own_answers_with_gold_and_skips_big_questions(tiny_qwen_dir)
     soft = out[0].meta["soft"]
     assert sum(soft) == pytest.approx(1.0) and soft[2] == pytest.approx(0.5 + 0.5 * own[2], abs=1e-5)
     assert "soft" not in out[2].meta
+
+
+def test_hard_items_are_the_wrong_or_unsure_ones_with_gold_labels(tiny_qwen_dir):
+    from os1.label import hard_items
+
+    be = HFLocalBackend(tiny_qwen_dir, device="cpu")
+    be.readout = "letters"
+    items = [Item(f"i{k}", "d", f"text {k}", FIT["topic"], k % 3) for k in range(6)]
+    eng = DecisionEngine(be)
+    hard, st = hard_items(eng, items, unsure_below=0.99, progress=False)  # an untrained model is unsure of all
+    assert st["checked"] == 6 and len(hard) == 6 and st["wrong"] + st["unsure"] == 6
+    assert [h.label for h in hard] == [it.label for it in items] and all(h.dataset == "d_hard" for h in hard)
+    none, _ = hard_items(eng, items, unsure_below=0.0, progress=False)
+    assert len(none) == st["wrong"]  # with no unsure bar only the wrong ones remain

@@ -134,6 +134,24 @@ def build_long(items: list[Item], pool: list[Item], tok, lengths: list[int], n: 
     return out
 
 
+def build_long_mixed(items: list[Item], pool: list[Item], tok, lengths: list[int], n: int, seed: int = 0) -> list[Item]:
+    """Training set for long states: n different items, each at ONE of the lengths (in turn), named
+    long_<dataset>_mix. Fillers come from the same pool (use a train split, never the evaluation split)."""
+    rng = random.Random(f"mix-{seed}")
+    items = list(items)
+    rng.shuffle(items)
+    items = items[:n]
+    out: list[Item] = []
+    for k, L in enumerate(lengths):
+        chunk = items[k::len(lengths)]
+        if not chunk:
+            continue
+        (rows,) = build_long(chunk, pool, tok, [L], len(chunk), seed + k).values()
+        for r in rows:
+            out.append(Item(r.id, f"long_{chunk[0].dataset}_mix", r.state, r.question, r.label, r.domain, r.meta))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- compute set
 
 NAMES = ["Asha", "Ravi", "Meera", "Kiran", "Arjun", "Divya", "Sanjay", "Lakshmi", "Vikram", "Neha", "Rahul", "Priya"]
@@ -291,6 +309,8 @@ def main(argv: list[str] | None = None) -> None:
     lg.add_argument("--n", type=int, default=100)
     lg.add_argument("--out", default="data_long")
     lg.add_argument("--seed", type=int, default=0)
+    lg.add_argument("--mixed", action="store_true",
+                    help="training set: n items, each at one of the lengths, written as long_<dataset>_mix.jsonl")
     cp = sub.add_parser("compute", help="counting, dates and arithmetic set")
     cp.add_argument("--n", type=int, default=60, help="items per family")
     cp.add_argument("--out", default="data_compute")
@@ -304,6 +324,13 @@ def main(argv: list[str] | None = None) -> None:
         lengths = [int(x) for x in a.lengths.split(",")]
         for d in a.datasets.split(","):
             items = load_items(Path(a.data) / f"{d}.jsonl")
+            if a.mixed:
+                rows = build_long_mixed(items, items, tok, lengths, a.n, a.seed)
+                name = f"long_{d}_mix"
+                write_jsonl(out / f"{name}.jsonl", (r.to_dict() for r in rows))
+                toks = sorted(r.meta["state_tokens"] for r in rows)
+                print(f"wrote {out / name}.jsonl  ({len(rows)} items, state tokens {toks[0]}-{toks[-1]})")
+                continue
             sets = build_long(items, items, tok, lengths, a.n, a.seed)
             for name, rows in sets.items():
                 write_jsonl(out / f"{name}.jsonl", (r.to_dict() for r in rows))

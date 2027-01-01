@@ -136,6 +136,25 @@ TREC_NAMES = {"ABBR": "abbreviation", "ENTY": "entity or thing", "DESC": "descri
               "HUM": "person or group", "LOC": "location", "NUM": "number, date or quantity"}
 
 
+def _massive(row, names):
+    """Amazon MASSIVE (English), 60 assistant intents: more intent variety next to Banking77 and CLINC150."""
+    return (
+        row["text"],
+        Question("choice", "Which assistant intent does this user request express?", [_pretty(n) for n in names]),
+        int(row["label"]),
+    )
+
+
+def names_from_text_column(ds: Any, label: str = "label", text: str = "label_text") -> list[str]:
+    """Label names for datasets that store them per row (SetFit mirrors): names[i] is the text of label i."""
+    found: dict[int, str] = {}
+    for lab, txt in zip(ds[label], ds[text]):
+        found.setdefault(int(lab), str(txt))
+    if sorted(found) != list(range(len(found))):
+        raise RuntimeError(f"labels are not 0..{len(found) - 1}: {sorted(found)[:10]}...")
+    return [found[i] for i in range(len(found))]
+
+
 def _trec(row, names):
     """SetFit/TREC-QC (a plain-data mirror; CogComp/trec needs a loading script recent `datasets` refuses).
     Its integer coarse ids are not in TREC order, so the label comes from the original code (DESC, HUM, ...)."""
@@ -198,6 +217,8 @@ SPECS: dict[str, Spec] = {
         # Phase 3 hard negatives: a candidate retrieved for the SAME query that annotators did not select.
         # Noisy on its own (some answer the query), so the build is followed by `os1.label filter`.
         Spec("msmarco_hard", "microsoft/ms_marco", "v1.1", "validation", None, "retrieval", _msmarco, group="hard"),
+        # Extra training variety (not in the benchmark): 60 assistant intents, names stored per row.
+        Spec("massive", "SetFit/amazon_massive_intent_en-US", None, "test", None, "assistant", _massive, group="extra"),
         # Phase 3 gold held-out sets: human labels, question wordings OS1 never saw.
         Spec("trec", "SetFit/TREC-QC", None, "test", None, "questions", _trec,
              ("ABBR", "ENTY", "DESC", "HUM", "LOC", "NUM"), group="gold"),
@@ -273,7 +294,7 @@ def build(name: str, n: int, out_dir: str | Path, seed: int = 0, split: str = "e
     spec = SPECS[name]
     hf_split = spec.split if split == "eval" else "train"
     ds = load_dataset(spec.hf_id, spec.config, split=hf_split)
-    names = label_names(spec, ds.features)
+    names = names_from_text_column(ds) if name == "massive" else label_names(spec, ds.features)
     picked = pick_rows(len(ds), n, seed, legacy_sampling)
     rows = [dict(ds[i], _row=i) for i in picked]
     if name == "msmarco":  # clean negatives (msmarco_hard keeps the same-query candidates instead): the selected passage of another query
